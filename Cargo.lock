@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "shogi-kifu-converter"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "csa",
  "encoding_rs",
