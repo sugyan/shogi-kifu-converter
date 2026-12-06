@@ -86,9 +86,9 @@ pub fn parse_kif_file<P: AsRef<Path>>(path: P) -> Result<JsonKifuFormat, ParseEr
 ///
 /// # Errors
 ///
-/// This function returns [`ParseError`] if it fails to parse the string,
-/// or if its 変化 blocks nest deeper than that: the tree is walked by recursion, and much
-/// deeper it would overflow the stack, which aborts the process.
+/// This function returns [`ParseError`] if it fails to parse the string, or if its 変化
+/// blocks nest more than 256 deep: the tree is walked by recursion, and much deeper it
+/// would overflow the stack, which aborts the process.
 pub fn parse_kif_str(s: &str) -> Result<JsonKifuFormat, ParseError> {
     let s = with_final_line_ending(s);
     match kif::parse(&s).finish() {
@@ -132,12 +132,12 @@ pub fn parse_ki2_file<P: AsRef<Path>>(path: P) -> Result<JsonKifuFormat, ParseEr
 /// Parses a KI2 formatted string to [`jkf::JsonKifuFormat`](crate::jkf::JsonKifuFormat)
 ///
 /// The `変化：N手` blocks after the main line are read into the `forks` of the moves they
-/// replace, as for KIF, and may nest as deep.
+/// replace, as for KIF, and may nest as deep: see [`parse_kif_str`].
 ///
 /// # Errors
 ///
-/// This function returns [`ParseError`] if it fails to parse the string,
-/// or if its 変化 blocks nest deeper than KIF's may.
+/// This function returns [`ParseError`] if it fails to parse the string, or if its 変化
+/// blocks nest more than 256 deep.
 pub fn parse_ki2_str(s: &str) -> Result<JsonKifuFormat, ParseError> {
     let s = with_final_line_ending(s);
     match ki2::parse(&s).finish() {
@@ -1348,6 +1348,15 @@ mod tests {
         // 上手 and 下手 name a side outright, though, so a `まで…` line naming one read
         // back as the other side's win. It reads as the same record marked △ for 上手
         // does, on the main line and in a 変化 block.
+        let check = |marked: &str, other_way_round: &str, expected: &str| {
+            let jkf = parse_ki2_str(marked).unwrap_or_else(|e| panic!("{marked}: {e}"));
+            assert_eq!(tree(&jkf.moves[1..]), expected, "{marked}");
+            let read =
+                parse_ki2_str(other_way_round).unwrap_or_else(|e| panic!("{other_way_round}: {e}"));
+            assert_eq!(read, jkf, "{other_way_round}");
+            let written = jkf.to_ki2_owned();
+            assert_eq!(parse_ki2_str(&written).ok(), Some(jkf), "{written}");
+        };
         for (marked, other_way_round, expected) in [
             (
                 "手合割：香落ち\n△５四歩 ▲７六歩\nまで2手で上手の反則勝ち\n",
@@ -1370,6 +1379,11 @@ mod tests {
                 "手合割：香落ち\n▲５四歩 △７六歩 ▲５二飛\n\n変化：2手\nまで1手で下手の反則勝ち\n",
                 "△54 ▲76(IllegalActionWhite) △52",
             ),
+            (
+                "手合割：香落ち\n△５四歩 ▲７六歩 △５二飛 ▲６六歩\n\n変化：3手\n△６二飛 ▲２六歩\n\n変化：4手\n▲６六歩\nまで4手で上手の反則勝ち\n",
+                "手合割：香落ち\n▲５四歩 △７六歩 ▲５二飛 △６六歩\n\n変化：3手\n▲６二飛 △２六歩\n\n変化：4手\n△６六歩\nまで4手で上手の反則勝ち\n",
+                "△54 ▲76 △52(△62 ▲26(▲66 IllegalActionBlack)) ▲66",
+            ),
             // 先手 and 後手 go by the marks, as the moves do: here 先手 is ▲, that is 上手.
             (
                 "手合割：香落ち\n△５四歩 ▲７六歩\nまで2手で後手の反則勝ち\n",
@@ -1377,14 +1391,15 @@ mod tests {
                 "△54 ▲76 IllegalActionBlack",
             ),
         ] {
-            let jkf = parse_ki2_str(marked).unwrap_or_else(|e| panic!("{marked}: {e}"));
-            assert_eq!(tree(&jkf.moves[1..]), expected, "{marked}");
-            let read = parse_ki2_str(other_way_round)
-                .unwrap_or_else(|e| panic!("{other_way_round}: {e}"));
-            assert_eq!(read, jkf, "{other_way_round}");
-            let written = jkf.to_ki2_owned();
-            assert_eq!(parse_ki2_str(&written).ok(), Some(jkf), "{written}");
+            check(marked, other_way_round, expected);
         }
+        // So does a board with 上手 to move, as a handicap game given by its position.
+        let board = "上手の持駒：なし\n  ９ ８ ７ ６ ５ ４ ３ ２ １\n+---------------------------+\n| ・ ・ ・ ・v玉 ・ ・ ・ ・|一\n| ・ ・ ・ ・ ・ ・ ・ ・ ・|二\n| ・ ・ ・ ・ ・ ・ ・ ・ ・|三\n| ・ ・ ・ ・ ・ ・ ・ ・ ・|四\n| ・ ・ ・ ・ ・ ・ ・ ・ ・|五\n| ・ ・ ・ ・ ・ ・ ・ ・ ・|六\n| ・ ・ ・ ・ ・ ・ ・ ・ ・|七\n| ・ ・ ・ ・ ・ ・ ・ ・ ・|八\n| ・ ・ ・ ・ 玉 ・ ・ ・ ・|九\n+---------------------------+\n下手の持駒：なし\n上手番\n";
+        check(
+            &format!("{board}△５二玉 ▲５八玉\nまで2手で上手の反則勝ち\n"),
+            &format!("{board}▲５二玉 △５八玉\nまで2手で上手の反則勝ち\n"),
+            "△52 ▲58 IllegalActionBlack",
+        );
     }
 
     #[test]
@@ -1592,12 +1607,13 @@ mod tests {
             assert_eq!(read.moves, expected.moves, "{format}");
         }
 
-        // A `\r` breaks a line too, but for one before `\n`, which is part of the line
-        // ending. The parsers stop at one before anything else, so a comment line with
-        // one did not read back, nor the record with it.
+        // A `\r` breaks a line too, but for one just before `\n` or at the very end, which
+        // only ends the line it is on. The parsers stop at one before anything else, so a
+        // comment line with one did not read back, nor the record with it.
         for (comment, lines) in [
             ("a\rb", &["a", "b"][..]),
             ("a\r\nb", &["a", "b"]),
+            ("a\r\r\nb", &["a", "", "b"]),
             ("a\r", &["a"]),
             ("x\n\ry", &["x", "", "y"]),
             ("&a\rb", &["&a", "b"]),
@@ -1613,6 +1629,11 @@ mod tests {
                 assert_eq!(read.moves[1].comments, lines, "{format} {comment:?}");
             }
         }
+        // Only a comment's first line can be a bookmark: a line after a break, `\r` or
+        // `\n`, gets its `*` however it starts.
+        let mut jkf = jkf.clone();
+        jkf.moves[1].comments = Some(vec![String::from("&a\r&b\n&c")]);
+        assert_eq!(jkf.to_ki2_owned(), "*a\n*b\n▲７六歩\n&a\n*&b\n*&c\n\n");
     }
 
     #[test]

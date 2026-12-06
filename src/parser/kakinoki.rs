@@ -411,7 +411,8 @@ pub(super) fn parse_without_moves(
 /// another, and so on, this many lines past the main line. `normalize`, the writers and
 /// the drop of the tree all walk it by recursion, so a tree some thousands deep overflows
 /// the stack, and that aborts the process: no caller can catch it. Records people make
-/// stay far short of this. The doc of `parse_kif_str` gives the number.
+/// stay far short of this. The docs of `parse_kif_str` and `parse_ki2_str` give the
+/// number.
 pub(super) const MAX_FORK_DEPTH: usize = 256;
 
 /// Attaches the 変化 blocks of a KIF or KI2 record, each `(ply, moves)` in the order the

@@ -130,11 +130,12 @@ fn result_line(input: &str) -> IResult<&str, Option<(MoveSpecial, bool)>, Verbos
     )(input)
 }
 
-// `first` is the side the marks have moving at the line's first ply, and `side` the side
-// really to move there. For the main line both are the initial position's side to move;
-// for a 変化 block, see `parse`. The two differ where a record marks its moves the other
-// way round: ▲ for 上手, who moves first in a handicap game, or for the first mover of a
-// board with White to move.
+// `side` is the side really to move at the line's first ply. `first` is the side the
+// marks have moving there, for a line with no move to show it: for the main line `side`
+// itself, as `normalize` turns nothing around then, and for a 変化 block the main line's
+// parity (see `parse`). The marks have the other side where a record marks its moves the
+// other way round: ▲ for 上手, who moves first in a handicap game, or for the first mover
+// of a board with White to move.
 fn moves<'a>(
     first: Color,
     side: Color,
@@ -258,9 +259,9 @@ fn fork<'a>(
             moves(side_to_move_at(first, ply), side_to_move_at(initial, ply)),
             |v| {
                 let mut v = v.into_iter();
-                let initial = v.next()?;
+                let lead = v.next()?;
                 let v = v.collect::<Vec<_>>();
-                (initial.comments.is_none() && !v.is_empty()).then_some(v)
+                (lead.comments.is_none() && !v.is_empty()).then_some(v)
             },
         )(input)?;
         Ok((input, (ply, v)))
