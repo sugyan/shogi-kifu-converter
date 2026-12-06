@@ -18,7 +18,7 @@ use std::path::Path;
 ///
 /// # Errors
 ///
-/// This function returns [`ConvertError`](crate::error::ConvertError) if it fails to parse the file.
+/// This function returns [`ParseError`] if it fails to parse the file.
 pub fn parse_csa_file<P: AsRef<Path>>(path: P) -> Result<JsonKifuFormat, ParseError> {
     let mut file = File::open(&path)?;
     let mut buf = String::new();
@@ -30,7 +30,7 @@ pub fn parse_csa_file<P: AsRef<Path>>(path: P) -> Result<JsonKifuFormat, ParseEr
 ///
 /// # Errors
 ///
-/// This function returns [`ConvertError`](crate::error::ConvertError) if it fails to parse the string.
+/// This function returns [`ParseError`] if it fails to parse the string.
 pub fn parse_csa_str(s: &str) -> Result<JsonKifuFormat, ParseError> {
     let mut jkf = JsonKifuFormat::try_from(csa::parse_csa(s)?)?;
     if let Err(err) = jkf.normalize() {
@@ -59,7 +59,7 @@ fn with_final_line_ending(s: &str) -> Cow<'_, str> {
 ///
 /// # Errors
 ///
-/// This function returns [`ConvertError`](crate::error::ConvertError) if it fails to parse the file.
+/// This function returns [`ParseError`] if it fails to parse the file.
 pub fn parse_kif_file<P: AsRef<Path>>(path: P) -> Result<JsonKifuFormat, ParseError> {
     let mut file = File::open(&path)?;
     let ext = path.as_ref().extension().ok_or(ParseError::FileExtension)?;
@@ -81,10 +81,12 @@ pub fn parse_kif_file<P: AsRef<Path>>(path: P) -> Result<JsonKifuFormat, ParseEr
 ///
 /// The `変化：N手` blocks after the main line are read into the `forks` of the moves they
 /// replace. Blocks may nest 256 deep, a block within a block within another, and so on.
+/// Written as JKF, a tree more than about 40 deep does not read back with
+/// [`parse_jkf_str`], which takes forks no deeper.
 ///
 /// # Errors
 ///
-/// This function returns [`ConvertError`](crate::error::ConvertError) if it fails to parse the string,
+/// This function returns [`ParseError`] if it fails to parse the string,
 /// or if its 変化 blocks nest deeper than that: the tree is walked by recursion, and much
 /// deeper it would overflow the stack, which aborts the process.
 pub fn parse_kif_str(s: &str) -> Result<JsonKifuFormat, ParseError> {
@@ -109,7 +111,7 @@ pub fn parse_kif_str(s: &str) -> Result<JsonKifuFormat, ParseError> {
 ///
 /// # Errors
 ///
-/// This function returns [`ConvertError`](crate::error::ConvertError) if it fails to parse the file.
+/// This function returns [`ParseError`] if it fails to parse the file.
 pub fn parse_ki2_file<P: AsRef<Path>>(path: P) -> Result<JsonKifuFormat, ParseError> {
     let mut file = File::open(&path)?;
     let ext = path.as_ref().extension().ok_or(ParseError::FileExtension)?;
@@ -134,7 +136,7 @@ pub fn parse_ki2_file<P: AsRef<Path>>(path: P) -> Result<JsonKifuFormat, ParseEr
 ///
 /// # Errors
 ///
-/// This function returns [`ConvertError`](crate::error::ConvertError) if it fails to parse the string,
+/// This function returns [`ParseError`] if it fails to parse the string,
 /// or if its 変化 blocks nest deeper than KIF's may.
 pub fn parse_ki2_str(s: &str) -> Result<JsonKifuFormat, ParseError> {
     let s = with_final_line_ending(s);
@@ -156,7 +158,9 @@ pub fn parse_ki2_str(s: &str) -> Result<JsonKifuFormat, ParseError> {
 ///
 /// # Errors
 ///
-/// This function returns [`ConvertError`](crate::error::ConvertError) if it fails to parse the file.
+/// This function returns [`ParseError`] if it fails to parse the file, or if its forks
+/// nest more than about 40 deep: serde_json, which reads it, stops at JSON nested 128
+/// deep, and each fork nests it three deeper.
 pub fn parse_jkf_file<P: AsRef<Path>>(path: P) -> Result<JsonKifuFormat, ParseError> {
     let file = File::open(&path)?;
     let mut jkf = serde_json::from_reader::<_, JsonKifuFormat>(BufReader::new(file))?;
@@ -167,13 +171,14 @@ pub fn parse_jkf_file<P: AsRef<Path>>(path: P) -> Result<JsonKifuFormat, ParseEr
     }
 }
 
-/// Parses a JSON file to [`jkf::JsonKifuFormat`](crate::jkf::JsonKifuFormat)
+/// Parses a JSON string to [`jkf::JsonKifuFormat`](crate::jkf::JsonKifuFormat)
 ///
 /// A move with no `from` is a drop, as JKF specifies, whether or not it is marked 打.
 ///
 /// # Errors
 ///
-/// This function returns [`ConvertError`](crate::error::ConvertError) if it fails to parse the file.
+/// This function returns [`ParseError`] if it fails to parse the string, or if its forks
+/// nest more than about 40 deep, as for [`parse_jkf_file`].
 pub fn parse_jkf_str(s: &str) -> Result<JsonKifuFormat, ParseError> {
     let mut jkf = serde_json::from_str::<JsonKifuFormat>(s)?;
     if let Err(err) = jkf.normalize_jkf() {
@@ -1335,6 +1340,54 @@ mod tests {
     }
 
     #[test]
+    fn ki2_fouls_named_by_role() {
+        use crate::converter::ToKi2;
+
+        // Some records mark a handicap game the other way round, ▲ for 上手, who moves
+        // first, and `normalize` turns every colour of one around, a foul's included.
+        // 上手 and 下手 name a side outright, though, so a `まで…` line naming one read
+        // back as the other side's win. It reads as the same record marked △ for 上手
+        // does, on the main line and in a 変化 block.
+        for (marked, other_way_round, expected) in [
+            (
+                "手合割：香落ち\n△５四歩 ▲７六歩\nまで2手で上手の反則勝ち\n",
+                "手合割：香落ち\n▲５四歩 △７六歩\nまで2手で上手の反則勝ち\n",
+                "△54 ▲76 IllegalActionBlack",
+            ),
+            (
+                "手合割：香落ち\n△５四歩\nまで1手で下手の反則勝ち\n",
+                "手合割：香落ち\n▲５四歩\nまで1手で下手の反則勝ち\n",
+                "△54 IllegalActionWhite",
+            ),
+            (
+                "手合割：香落ち\n△５四歩 ▲７六歩 △５二飛\n\n変化：3手\n△６二飛\nまで3手で下手の反則勝ち\n",
+                "手合割：香落ち\n▲５四歩 △７六歩 ▲５二飛\n\n変化：3手\n▲６二飛\nまで3手で下手の反則勝ち\n",
+                "△54 ▲76 △52(△62 IllegalActionWhite)",
+            ),
+            // A block with no move of its own goes by the main line's marks.
+            (
+                "手合割：香落ち\n△５四歩 ▲７六歩 △５二飛\n\n変化：2手\nまで1手で下手の反則勝ち\n",
+                "手合割：香落ち\n▲５四歩 △７六歩 ▲５二飛\n\n変化：2手\nまで1手で下手の反則勝ち\n",
+                "△54 ▲76(IllegalActionWhite) △52",
+            ),
+            // 先手 and 後手 go by the marks, as the moves do: here 先手 is ▲, that is 上手.
+            (
+                "手合割：香落ち\n△５四歩 ▲７六歩\nまで2手で後手の反則勝ち\n",
+                "手合割：香落ち\n▲５四歩 △７六歩\nまで2手で先手の反則勝ち\n",
+                "△54 ▲76 IllegalActionBlack",
+            ),
+        ] {
+            let jkf = parse_ki2_str(marked).unwrap_or_else(|e| panic!("{marked}: {e}"));
+            assert_eq!(tree(&jkf.moves[1..]), expected, "{marked}");
+            let read = parse_ki2_str(other_way_round)
+                .unwrap_or_else(|e| panic!("{other_way_round}: {e}"));
+            assert_eq!(read, jkf, "{other_way_round}");
+            let written = jkf.to_ki2_owned();
+            assert_eq!(parse_ki2_str(&written).ok(), Some(jkf), "{written}");
+        }
+    }
+
+    #[test]
     fn ki2_writer_result_lines() {
         use crate::converter::ToKi2;
         use crate::jkf::MoveSpecial::*;
@@ -1537,6 +1590,28 @@ mod tests {
         for (format, read) in [("KI2", parse_ki2_str(&ki2)), ("KIF", parse_kif_str(&kif))] {
             let read = read.unwrap_or_else(|e| panic!("{format}: {e}"));
             assert_eq!(read.moves, expected.moves, "{format}");
+        }
+
+        // A `\r` breaks a line too, but for one before `\n`, which is part of the line
+        // ending. The parsers stop at one before anything else, so a comment line with
+        // one did not read back, nor the record with it.
+        for (comment, lines) in [
+            ("a\rb", &["a", "b"][..]),
+            ("a\r\nb", &["a", "b"]),
+            ("a\r", &["a"]),
+            ("x\n\ry", &["x", "", "y"]),
+            ("&a\rb", &["&a", "b"]),
+        ] {
+            let mut jkf = jkf.clone();
+            jkf.moves[1].comments = Some(vec![String::from(comment)]);
+            let lines = Some(lines.iter().map(|&s| String::from(s)).collect::<Vec<_>>());
+            for (format, read) in [
+                ("KI2", parse_ki2_str(&jkf.to_ki2_owned())),
+                ("KIF", parse_kif_str(&jkf.to_kif_owned())),
+            ] {
+                let read = read.unwrap_or_else(|e| panic!("{format} {comment:?}: {e}"));
+                assert_eq!(read.moves[1].comments, lines, "{format} {comment:?}");
+            }
         }
     }
 

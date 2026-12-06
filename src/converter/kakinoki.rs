@@ -204,9 +204,16 @@ pub(super) fn write_initial<W: Write>(
 /// `*`, as tsshogi writes one. The text after a break used to go out bare, and read back
 /// as whatever it looked like: a move, a `まで…` line, or a 変化 block, which became a
 /// fork.
+///
+/// A `\r` breaks a line too, but for one before `\n`, which ends the line with it. The
+/// parsers end a line at `\n` or `\r\n` only, and stop at a `\r` before anything else,
+/// so a comment line with one did not read back, nor the record with it.
 pub(super) fn write_comments<W: Write>(comments: &[String], sink: &mut W) -> Result {
     for comment in comments {
-        for (i, line) in comment.split('\n').enumerate() {
+        let lines = comment
+            .split('\n')
+            .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'));
+        for (i, line) in lines.enumerate() {
             if i > 0 || !line.starts_with('&') {
                 sink.write_char('*')?;
             }
