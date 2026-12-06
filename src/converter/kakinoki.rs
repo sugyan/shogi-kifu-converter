@@ -198,6 +198,25 @@ pub(super) fn write_initial<W: Write>(
     Ok(())
 }
 
+/// Writes `comments` a line each, after `*`, or as they are for a `&` bookmark.
+///
+/// A comment with a line break in it is written as that many lines, each after its own
+/// `*`, as tsshogi writes one. The text after a break used to go out bare, and read back
+/// as whatever it looked like: a move, a `まで…` line, or a 変化 block, which became a
+/// fork.
+pub(super) fn write_comments<W: Write>(comments: &[String], sink: &mut W) -> Result {
+    for comment in comments {
+        for (i, line) in comment.split('\n').enumerate() {
+            if i > 0 || !line.starts_with('&') {
+                sink.write_char('*')?;
+            }
+            sink.write_str(line)?;
+            sink.write_char('\n')?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

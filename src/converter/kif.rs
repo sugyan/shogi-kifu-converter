@@ -1,4 +1,6 @@
-use super::kakinoki::{write_header, write_initial, write_kansuji, write_sanyou_suji};
+use super::kakinoki::{
+    write_comments, write_header, write_initial, write_kansuji, write_sanyou_suji,
+};
 use crate::jkf::*;
 use crate::normalizer::{initial_side_to_move, side_to_move_at};
 use std::fmt::{Result, Write};
@@ -9,6 +11,16 @@ pub trait ToKif {
     ///
     /// This function returns Err(core::fmt::Error)
     /// if and only if it fails to write to `sink`.
+    ///
+    /// A special is written in KIF's words, which read back as the same special but for
+    /// these:
+    ///
+    /// - A foul by the side to move, `+ILLEGAL_ACTION` with Black to move or
+    ///   `-ILLEGAL_ACTION` with White to move, is 反則負け, which reads back as
+    ///   ILLEGAL_MOVE.
+    /// - HIKIWAKE, a draw declared, is 持将棋, as tsshogi writes it, which reads back as
+    ///   JISHOGI.
+    /// - MATTA and ERROR have no words in KIF, and are 中断, which reads back as CHUDAN.
     ///
     /// A value [`normalize`](JsonKifuFormat::normalize) would reject is written as far as
     /// KIF can express it: a move entry with neither `move` nor `special` is left out.
@@ -56,14 +68,14 @@ fn special_word(special: MoveSpecial, to_move: Color) -> &'static str {
         MoveSpecial::SpecialIllegalMove => "反則負け",
         MoveSpecial::SpecialIllegalActionBlack => foul(Color::Black),
         MoveSpecial::SpecialIllegalActionWhite => foul(Color::White),
-        MoveSpecial::SpecialJishogi => "持将棋",
+        // HIKIWAKE declares a draw with the kings entered, that is a 持将棋, and tsshogi
+        // writes it as one. It was written as 中断, which reads back as no result at all.
+        MoveSpecial::SpecialJishogi | MoveSpecial::SpecialHikiwake => "持将棋",
         MoveSpecial::SpecialKachi => "入玉勝ち",
         MoveSpecial::SpecialTsumi => "詰み",
         MoveSpecial::SpecialFuzumi => "不詰",
         // KIF has no word for these.
-        MoveSpecial::SpecialHikiwake | MoveSpecial::SpecialMatta | MoveSpecial::SpecialError => {
-            "中断"
-        }
+        MoveSpecial::SpecialMatta | MoveSpecial::SpecialError => "中断",
     }
 }
 
@@ -160,13 +172,7 @@ fn write_move_lines<W: Write>(
         }
         sink.write_char('\n')?;
         if let Some(comments) = &mf.comments {
-            for comment in comments {
-                if !comment.starts_with('&') {
-                    sink.write_char('*')?;
-                }
-                sink.write_str(comment)?;
-                sink.write_char('\n')?;
-            }
+            write_comments(comments, sink)?;
         }
         // A fork with nothing to write would leave a bare 変化 header, and two of those
         // after the last block of moves do not read back.
@@ -195,13 +201,7 @@ fn write_move_lines<W: Write>(
 fn write_moves<W: Write>(moves: &[MoveFormat], first: Color, sink: &mut W) -> Result {
     sink.write_str("手数----指手---------消費時間--\n")?;
     if let Some(comments) = moves.first().and_then(|mf| mf.comments.as_ref()) {
-        for comment in comments {
-            if !comment.starts_with('&') {
-                sink.write_char('*')?;
-            }
-            sink.write_str(comment)?;
-            sink.write_char('\n')?;
-        }
+        write_comments(comments, sink)?;
     }
     write_move_lines(moves.get(1..).unwrap_or_default(), 1, first, sink)
 }

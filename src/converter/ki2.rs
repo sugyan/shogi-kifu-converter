@@ -1,4 +1,6 @@
-use super::kakinoki::{write_header, write_initial, write_kansuji, write_sanyou_suji};
+use super::kakinoki::{
+    write_comments, write_header, write_initial, write_kansuji, write_sanyou_suji,
+};
 use crate::jkf::*;
 use crate::normalizer::{initial_side_to_move, side_to_move_at};
 use std::fmt::{Error, Result, Write};
@@ -12,9 +14,18 @@ pub trait ToKi2 {
     ///
     /// A line of moves stops at its first special, which is written as the `まで…` line
     /// that says how the game ended: a KI2 record ends at its result, and the moves after
-    /// one are not played. HIKIWAKE, MATTA and ERROR have no words in KI2 and are written
-    /// as 中断, as the KIF writer does. The forks of the moves written follow the main line
-    /// as `変化：N手` blocks, each block's own forks right after it.
+    /// one are not played. The line is in tsshogi's words, which read back as the same
+    /// special but for these, written as the KIF writer writes them:
+    ///
+    /// - A foul by the side to move, `+ILLEGAL_ACTION` with Black to move or
+    ///   `-ILLEGAL_ACTION` with White to move, is its 反則負け, which reads back as
+    ///   ILLEGAL_MOVE.
+    /// - HIKIWAKE, a draw declared, is 持将棋, as tsshogi writes it, which reads back as
+    ///   JISHOGI.
+    /// - MATTA and ERROR have no words in KI2, and are 中断, which reads back as CHUDAN.
+    ///
+    /// The forks of the moves written follow the main line as `変化：N手` blocks, each
+    /// block's own forks right after it.
     ///
     /// A value [`normalize`](JsonKifuFormat::normalize) would reject is written as far as
     /// KI2 can express it: a move entry with neither `move` nor `special` is left out.
@@ -49,17 +60,6 @@ fn write_move_kind<W: Write>(kind: Kind, sink: &mut W) -> Result {
     }
 }
 
-fn write_comments<W: Write>(comments: &[String], sink: &mut W) -> Result {
-    for comment in comments {
-        if !comment.starts_with('&') {
-            sink.write_char('*')?;
-        }
-        sink.write_str(comment)?;
-        sink.write_char('\n')?;
-    }
-    Ok(())
-}
-
 // What a `まで…` line calls the sides: 下手 and 上手 in a handicap game, as Kifu for
 // Windows writes them, and 先手 and 後手 otherwise. The parser reads either.
 #[derive(Clone, Copy)]
@@ -92,9 +92,8 @@ impl Sides {
     }
 }
 
-// The `まで…` line for `special` at `ply`, in the words tsshogi writes. The parser goes
-// by the side it names only for 反則勝ち, the winner, to tell whose foul it was; the other
-// wordings name the side tsshogi names.
+// The `まで…` line for `special` at `ply`, in the words tsshogi writes, and naming the
+// side tsshogi names, though in a handicap game by Kifu for Windows' name for it.
 fn write_result_line<W: Write>(
     special: MoveSpecial,
     ply: usize,
@@ -111,12 +110,22 @@ fn write_result_line<W: Write>(
         MoveSpecial::SpecialTimeUp => {
             sink.write_fmt(format_args!("時間切れにより{}の勝ち", sides.name(moved)))?;
         }
-        // The winner is named, and the foul read back as the other side's.
-        MoveSpecial::SpecialIllegalActionBlack => {
-            sink.write_fmt(format_args!("{}の反則勝ち", sides.name(Color::White)))?;
-        }
-        MoveSpecial::SpecialIllegalActionWhite => {
-            sink.write_fmt(format_args!("{}の反則勝ち", sides.name(Color::Black)))?;
+        // 反則勝ち is a win for the side to move, on the foul of the side that moved last:
+        // tsshogi and json-kifu-format read it so whichever side the line names. A foul
+        // by the side to move is its loss, which can only be written as its 反則負け, as
+        // tsshogi and the KIF writer write it, and reads back as ILLEGAL_MOVE.
+        MoveSpecial::SpecialIllegalActionBlack | MoveSpecial::SpecialIllegalActionWhite => {
+            let offender = if special == MoveSpecial::SpecialIllegalActionBlack {
+                Color::Black
+            } else {
+                Color::White
+            };
+            let word = if offender == to_move {
+                "反則負け"
+            } else {
+                "反則勝ち"
+            };
+            sink.write_fmt(format_args!("{}の{}", sides.name(to_move), word))?;
         }
         MoveSpecial::SpecialIllegalMove => {
             sink.write_fmt(format_args!("{}の反則負け", sides.name(to_move)))?;
@@ -125,14 +134,15 @@ fn write_result_line<W: Write>(
             sink.write_fmt(format_args!("{}の入玉勝ち", sides.name(to_move)))?;
         }
         MoveSpecial::SpecialSennichite => sink.write_str("千日手")?,
-        MoveSpecial::SpecialJishogi => sink.write_str("持将棋")?,
+        // HIKIWAKE declares a draw with the kings entered, that is a 持将棋, and tsshogi
+        // writes it as one.
+        MoveSpecial::SpecialJishogi | MoveSpecial::SpecialHikiwake => sink.write_str("持将棋")?,
         MoveSpecial::SpecialTsumi => sink.write_str("詰み")?,
         MoveSpecial::SpecialFuzumi => sink.write_str("不詰")?,
-        // KI2 has no words for the last three.
-        MoveSpecial::SpecialChudan
-        | MoveSpecial::SpecialHikiwake
-        | MoveSpecial::SpecialMatta
-        | MoveSpecial::SpecialError => sink.write_str("中断")?,
+        // KI2 has no words for the last two.
+        MoveSpecial::SpecialChudan | MoveSpecial::SpecialMatta | MoveSpecial::SpecialError => {
+            sink.write_str("中断")?
+        }
     }
     sink.write_char('\n')
 }

@@ -192,7 +192,7 @@ fn spaces(input: &str) -> IResult<&str, (), VerboseError<&str>> {
 }
 
 // `変化：N手`, the header of a 変化 block, and N, the ply the block branches at. tsshogi
-// also takes an ASCII colon, and spaces around it.
+// also takes an ASCII colon, and spaces before 変化 and after the colon.
 fn fork_header(input: &str) -> IResult<&str, usize, VerboseError<&str>> {
     delimited(
         tuple((spaces, tag("変化"), alt((tag("："), tag(":"))), spaces)),
@@ -205,9 +205,9 @@ fn fork_header(input: &str) -> IResult<&str, usize, VerboseError<&str>> {
 // as the main line is, its `まで…` line included. KIF takes the ply from the number on a
 // block's first move line; KI2 moves carry no number, so it comes from the header.
 //
-// `initial` is the side to move in the initial position.
+// `first` is the side the record's marks have moving at ply 1: see `parse`.
 fn fork<'a>(
-    initial: Color,
+    first: Color,
 ) -> impl FnMut(&'a str) -> IResult<&'a str, (usize, Vec<MoveFormat>), VerboseError<&'a str>> {
     move |input| {
         let (input, ply) = preceded(multispace0, fork_header)(input)?;
@@ -215,8 +215,8 @@ fn fork<'a>(
         // position. A block has no such entry: JKF has no place for comments there, so
         // a block with them is rejected rather than losing them, as is a block with no
         // move or special to replace the move at its ply. A 反則勝ち token with no move
-        // before it in the block goes by the side to move at that ply.
-        let (input, v) = map_opt(moves(side_to_move_at(initial, ply)), |v| {
+        // before it in the block goes by the side the marks have to move at that ply.
+        let (input, v) = map_opt(moves(side_to_move_at(first, ply)), |v| {
             let mut v = v.into_iter();
             let initial = v.next()?;
             let v = v.collect::<Vec<_>>();
@@ -237,7 +237,20 @@ pub(crate) fn parse(input: &str) -> IResult<&str, JsonKifuFormat, VerboseError<&
             // The 変化 blocks come after the main line and its `まで…` line. A block naming
             // a ply the line it attaches to does not reach is an error, as for KIF.
             let (input, v) = map_opt(
-                pair(moves(initial), many0(fork(initial))),
+                |input| {
+                    let (input, main) = moves(initial)(input)?;
+                    // A block's marks go the way the main line's do: where the main line
+                    // opens with the mark of the side not to move (▲ in a handicap game),
+                    // `normalize` inverts every colour in the tree, the blocks' included.
+                    // A 反則勝ち token that opens a block has no mark of its own, so its
+                    // side is taken from the same parity, to be inverted with the rest.
+                    let first = main
+                        .get(1)
+                        .and_then(|mf| mf.move_)
+                        .map_or(initial, |mmf| mmf.color);
+                    let (input, forks) = many0(fork(first))(input)?;
+                    Ok((input, (main, forks)))
+                },
                 |(moves, forks)| merge_forks(moves, forks),
             )(input)?;
             jkf.moves.extend(v);
