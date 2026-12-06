@@ -341,6 +341,16 @@ pub(crate) fn initial_side_to_move(initial: Option<&Initial>) -> Color {
         .map_or(Color::Black, |pos| pos.side_to_move().into())
 }
 
+// The side to move at `ply`, when `first` moves at ply 1: what KIF and KI2 go by where a
+// line has no move to tell.
+pub(crate) fn side_to_move_at(first: Color, ply: usize) -> Color {
+    match (ply % 2 == 1, first) {
+        (true, side) => side,
+        (false, Color::Black) => Color::White,
+        (false, Color::White) => Color::Black,
+    }
+}
+
 fn normalize_initial(jkf: &mut JsonKifuFormat) -> Result<(), NormalizeError> {
     if let Some(initial) = &mut jkf.initial {
         // JKF reads `data` only with the OTHER preset, and so does the replay. Next to any

@@ -1,6 +1,6 @@
 use super::kakinoki::{write_header, write_initial, write_kansuji, write_sanyou_suji};
 use crate::jkf::*;
-use crate::normalizer::initial_side_to_move;
+use crate::normalizer::{initial_side_to_move, side_to_move_at};
 use std::fmt::{Result, Write};
 
 /// A type that is convertible to KIF format.
@@ -139,12 +139,7 @@ fn write_move_lines<W: Write>(
                 }
             }
         } else if let Some(special) = mf.special {
-            let to_move = match (i % 2 == 1, first) {
-                (true, side) => side,
-                (false, Color::Black) => Color::White,
-                (false, Color::White) => Color::Black,
-            };
-            let word = special_word(special, to_move);
+            let word = special_word(special, side_to_move_at(first, i));
             sink.write_str(word)?;
             // Two columns a character, like the rest of the line.
             offset += 2 * word.chars().count();
@@ -175,7 +170,12 @@ fn write_move_lines<W: Write>(
         }
         // A fork with nothing to write would leave a bare 変化 header, and two of those
         // after the last block of moves do not read back.
-        for fork in mf.forks.iter().flatten() {
+        //
+        // The blocks are written from the stack, so the later plies come first, as Kifu
+        // for Windows writes them, and the forks of one move go on in reverse to come off
+        // in their order: the parser reads blocks at the same ply back as siblings, in
+        // the order they are written.
+        for fork in mf.forks.iter().flatten().rev() {
             if fork
                 .iter()
                 .any(|mf| mf.move_.is_some() || mf.special.is_some())

@@ -407,6 +407,54 @@ pub(super) fn parse_without_moves(
     )(input)
 }
 
+/// Attaches the 変化 blocks of a KIF or KI2 record, each `(ply, moves)` in the order the
+/// record gives them, to the moves they replace.
+///
+/// A block branches from the block before it, or from a line that one branched from: the
+/// nearest of them that starts at an earlier ply, the main line (at ply 0) last. That is
+/// the stack json-kifu-format keeps for both formats, and Kifu for Windows and tsshogi
+/// write the blocks in that order. So blocks at the same ply are alternatives to the same
+/// move, and go into its `forks` side by side, in the order they come.
+///
+/// `moves` is the main line, `moves[0]` included, so its index is the ply. A block has
+/// no `moves[0]`, so its index is the ply less the one it starts at.
+///
+/// Returns `None` if a block names a ply that the line it attaches to does not reach,
+/// ply 0 included: that is the initial position, which no move replaces.
+pub(super) fn merge_forks(
+    mut moves: Vec<MoveFormat>,
+    mut forks: Vec<(usize, Vec<MoveFormat>)>,
+) -> Option<Vec<MoveFormat>> {
+    fn attach(moves: &mut [MoveFormat], index: usize, fork: Vec<MoveFormat>) -> Option<()> {
+        let mf = moves.get_mut(index)?;
+        mf.forks.get_or_insert_with(Vec::new).push(fork);
+        Some(())
+    }
+
+    // From the last block back, so that a block has all of its own forks before it is
+    // moved into the line it attaches to. `stack` holds the blocks still to attach, the
+    // earliest on top. A block at the same ply as the one before it stays on the stack:
+    // it is that block's sibling, not its fork.
+    let mut stack = Vec::new();
+    while let Some(fork) = forks.pop() {
+        stack.push(fork);
+        if let Some((i, last)) = forks.last_mut() {
+            while stack.last().is_some_and(|(j, _)| j > i) {
+                if let Some((j, fork)) = stack.pop() {
+                    attach(last, j - *i, fork)?;
+                }
+            }
+        }
+    }
+    while let Some((i, fork)) = stack.pop() {
+        if i == 0 {
+            return None;
+        }
+        attach(&mut moves, i, fork)?;
+    }
+    Some(moves)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

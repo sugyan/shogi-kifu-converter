@@ -1,6 +1,6 @@
 use super::kakinoki::{
-    comment_line, move_comment_line, move_to, not_move_line, parse_without_moves, piece_kind,
-    special_word,
+    comment_line, merge_forks, move_comment_line, move_to, not_move_line, parse_without_moves,
+    piece_kind, special_word,
 };
 use crate::jkf::*;
 use crate::normalizer::{initial_side_to_move, invert_colors};
@@ -206,39 +206,9 @@ fn main_moves(input: &str) -> IResult<&str, (Option<usize>, Vec<MoveFormat>), Ve
 fn entire_moves(
     input: &str,
 ) -> IResult<&str, (Option<usize>, Vec<MoveFormat>), VerboseError<&str>> {
-    // The ply a fork branches at is the number printed in the file, so it can name a
-    // ply that does not exist in the line it attaches to. Returns `None` in that case
-    // instead of indexing out of bounds.
-    fn attach(moves: &mut [MoveFormat], index: usize, fork: Vec<MoveFormat>) -> Option<()> {
-        let mf = moves.get_mut(index)?;
-        if let Some(v) = &mut mf.forks {
-            v.push(fork);
-        } else {
-            mf.forks = Some(vec![fork]);
-        }
-        Some(())
-    }
-
-    fn merge_forks(
-        (mut moves, mut forks): (Vec<MoveFormat>, Vec<(usize, Vec<MoveFormat>)>),
-    ) -> Option<Vec<MoveFormat>> {
-        let mut stack = Vec::new();
-        while let Some(fork) = forks.pop() {
-            stack.push(fork);
-            if let Some((i, last)) = forks.last_mut() {
-                while stack.last().map_or(false, |(j, _)| j >= i) {
-                    if let Some((j, fork)) = stack.pop() {
-                        attach(last, j.checked_sub(*i)?, fork)?;
-                    }
-                }
-            }
-        }
-        while let Some((i, fork)) = stack.pop() {
-            attach(&mut moves, i, fork)?;
-        }
-        Some(moves)
-    }
-
+    // The ply a fork branches at is the number printed on its first move line, so it can
+    // name a ply that does not exist in the line it attaches to: `merge_forks` gives
+    // `None` for that, and the record is rejected.
     map_opt(
         pair(
             // The 手数 header, which may follow blank lines. With no header, one line no
@@ -261,7 +231,7 @@ fn entire_moves(
                 moves_with_index,
             )),
         ),
-        |((first, moves), forks)| Some((first, merge_forks((moves, forks))?)),
+        |((first, moves), forks)| Some((first, merge_forks(moves, forks)?)),
     )(input)
 }
 

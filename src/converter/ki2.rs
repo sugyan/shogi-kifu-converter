@@ -1,6 +1,7 @@
 use super::kakinoki::{write_header, write_initial, write_kansuji, write_sanyou_suji};
 use crate::jkf::*;
-use std::fmt::{Result, Write};
+use crate::normalizer::{initial_side_to_move, side_to_move_at};
+use std::fmt::{Error, Result, Write};
 
 /// A type that is convertible to KI2 format.
 pub trait ToKi2 {
@@ -9,8 +10,11 @@ pub trait ToKi2 {
     /// This function returns Err(core::fmt::Error)
     /// if and only if it fails to write to `sink`.
     ///
-    /// The moves stop at the first special: a KI2 record ends at its result, and the
-    /// moves after one are not played.
+    /// A line of moves stops at its first special, which is written as the `まで…` line
+    /// that says how the game ended: a KI2 record ends at its result, and the moves after
+    /// one are not played. HIKIWAKE, MATTA and ERROR have no words in KI2 and are written
+    /// as 中断, as the KIF writer does. The forks of the moves written follow the main line
+    /// as `変化：N手` blocks, each block's own forks right after it.
     ///
     /// A value [`normalize`](JsonKifuFormat::normalize) would reject is written as far as
     /// KI2 can express it: a move entry with neither `move` nor `special` is left out.
@@ -45,17 +49,111 @@ fn write_move_kind<W: Write>(kind: Kind, sink: &mut W) -> Result {
     }
 }
 
-fn write_moves<W: Write>(moves: &[MoveFormat], sink: &mut W) -> Result {
-    if let Some(comments) = moves.first().and_then(|mf| mf.comments.as_ref()) {
-        for comment in comments {
-            if !comment.starts_with('&') {
-                sink.write_char('*')?;
-            }
-            sink.write_str(comment)?;
-            sink.write_char('\n')?;
+fn write_comments<W: Write>(comments: &[String], sink: &mut W) -> Result {
+    for comment in comments {
+        if !comment.starts_with('&') {
+            sink.write_char('*')?;
+        }
+        sink.write_str(comment)?;
+        sink.write_char('\n')?;
+    }
+    Ok(())
+}
+
+// What a `まで…` line calls the sides: 下手 and 上手 in a handicap game, as Kifu for
+// Windows writes them, and 先手 and 後手 otherwise. The parser reads either.
+#[derive(Clone, Copy)]
+struct Sides {
+    // The side to move at ply 1.
+    first: Color,
+    names: [&'static str; 2],
+}
+
+impl Sides {
+    fn new(initial: &Option<Initial>) -> Self {
+        let handicap = initial.as_ref().is_some_and(|initial| {
+            !matches!(initial.preset, Preset::PresetHirate | Preset::PresetOther)
+        });
+        Sides {
+            first: initial_side_to_move(initial.as_ref()),
+            names: if handicap {
+                ["下手", "上手"]
+            } else {
+                ["先手", "後手"]
+            },
         }
     }
-    let moves = moves.get(1..).unwrap_or_default();
+
+    fn name(&self, color: Color) -> &'static str {
+        match color {
+            Color::Black => self.names[0],
+            Color::White => self.names[1],
+        }
+    }
+}
+
+// The `まで…` line for `special` at `ply`, in the words tsshogi writes. The parser goes
+// by the side it names only for 反則勝ち, the winner, to tell whose foul it was; the other
+// wordings name the side tsshogi names.
+fn write_result_line<W: Write>(
+    special: MoveSpecial,
+    ply: usize,
+    sides: Sides,
+    sink: &mut W,
+) -> Result {
+    let to_move = side_to_move_at(sides.first, ply);
+    let moved = side_to_move_at(sides.first, ply + 1);
+    sink.write_fmt(format_args!("まで{}手で", ply.saturating_sub(1)))?;
+    match special {
+        MoveSpecial::SpecialToryo => {
+            sink.write_fmt(format_args!("{}の勝ち", sides.name(moved)))?;
+        }
+        MoveSpecial::SpecialTimeUp => {
+            sink.write_fmt(format_args!("時間切れにより{}の勝ち", sides.name(moved)))?;
+        }
+        // The winner is named, and the foul read back as the other side's.
+        MoveSpecial::SpecialIllegalActionBlack => {
+            sink.write_fmt(format_args!("{}の反則勝ち", sides.name(Color::White)))?;
+        }
+        MoveSpecial::SpecialIllegalActionWhite => {
+            sink.write_fmt(format_args!("{}の反則勝ち", sides.name(Color::Black)))?;
+        }
+        MoveSpecial::SpecialIllegalMove => {
+            sink.write_fmt(format_args!("{}の反則負け", sides.name(to_move)))?;
+        }
+        MoveSpecial::SpecialKachi => {
+            sink.write_fmt(format_args!("{}の入玉勝ち", sides.name(to_move)))?;
+        }
+        MoveSpecial::SpecialSennichite => sink.write_str("千日手")?,
+        MoveSpecial::SpecialJishogi => sink.write_str("持将棋")?,
+        MoveSpecial::SpecialTsumi => sink.write_str("詰み")?,
+        MoveSpecial::SpecialFuzumi => sink.write_str("不詰")?,
+        // KI2 has no words for the last three.
+        MoveSpecial::SpecialChudan
+        | MoveSpecial::SpecialHikiwake
+        | MoveSpecial::SpecialMatta
+        | MoveSpecial::SpecialError => sink.write_str("中断")?,
+    }
+    sink.write_char('\n')
+}
+
+fn write_moves<W: Write>(moves: &[MoveFormat], sides: Sides, sink: &mut W) -> Result {
+    if let Some(comments) = moves.first().and_then(|mf| mf.comments.as_ref()) {
+        write_comments(comments, sink)?;
+    }
+    write_line(moves.get(1..).unwrap_or_default(), 1, sides, sink)?;
+    Ok(())
+}
+
+// Writes `moves`, a line whose first entry is at `ply`, and then the 変化 blocks of the
+// moves it writes. Returns whether the output ends in a blank line, which the next block
+// then needs no other in front of.
+fn write_line<W: Write>(
+    moves: &[MoveFormat],
+    ply: usize,
+    sides: Sides,
+    sink: &mut W,
+) -> std::result::Result<bool, Error> {
     // A KI2 record ends at its result, so the moves after a special cannot be written:
     // they are not played, and written out they read back as played.
     let end = moves
@@ -63,12 +161,20 @@ fn write_moves<W: Write>(moves: &[MoveFormat], sink: &mut W) -> Result {
         .position(|mf| mf.special.is_some())
         .map_or(moves.len(), |i| i + 1);
     // An entry with neither a move nor a special has nothing to write. `normalize`
-    // rejects one, so only a value built by hand gets here, and it is left out.
-    let mut it = moves[..end]
-        .iter()
-        .filter(|mf| mf.move_.is_some() || mf.special.is_some())
+    // rejects one, so only a value built by hand gets here: it is left out, and the plies
+    // after it are numbered as if it were not there.
+    let mut it = (ply..)
+        .zip(
+            moves[..end]
+                .iter()
+                .filter(|mf| mf.move_.is_some() || mf.special.is_some()),
+        )
         .peekable();
-    while let Some(mf) = it.next() {
+    let mut forks_stack = Vec::new();
+    // Whether the last move written is on a line not yet ended, and whether the line
+    // ends in a `まで…` line, which needs no line ending after it.
+    let (mut open, mut closed) = (false, false);
+    while let Some((i, mf)) = it.next() {
         if let Some(mv) = &mf.move_ {
             match mv.color {
                 Color::Black => sink.write_char('▲')?,
@@ -105,29 +211,70 @@ fn write_moves<W: Write>(moves: &[MoveFormat], sink: &mut W) -> Result {
                     sink.write_str("不成")?;
                 }
             }
-        }
-        if let Some(comments) = &mf.comments {
-            sink.write_char('\n')?;
-            for comment in comments {
-                if !comment.starts_with('&') {
-                    sink.write_char('*')?;
-                }
-                sink.write_str(comment)?;
+            // The moves share a line until one has comments, which go on the lines after
+            // it. The `まで…` line goes on a line of its own.
+            open = false;
+            if let Some(comments) = &mf.comments {
                 sink.write_char('\n')?;
+                write_comments(comments, sink)?;
+            } else if let Some((_, next)) = it.peek() {
+                if next.move_.is_some() {
+                    sink.write_char(' ')?;
+                    open = true;
+                } else {
+                    sink.write_char('\n')?;
+                }
+            } else {
+                open = true;
             }
-        } else if it.peek().is_some() {
-            sink.write_char(' ')?;
+        } else if let Some(special) = mf.special {
+            write_result_line(special, i, sides, sink)?;
+            // tsshogi writes a special's comments after the `まで…` line, and the parser
+            // reads them back onto the special.
+            if let Some(comments) = &mf.comments {
+                write_comments(comments, sink)?;
+            }
+            closed = true;
+        }
+        // A fork with nothing to write would leave a bare 変化 header, which does not
+        // read back.
+        //
+        // The blocks are written from the stack, so the later plies come first, as Kifu
+        // for Windows and tsshogi write them, and the forks of one move go on in reverse
+        // to come off in their order: the parser reads blocks at the same ply back as
+        // siblings, in the order they are written.
+        for fork in mf.forks.iter().flatten().rev() {
+            if fork
+                .iter()
+                .any(|mf| mf.move_.is_some() || mf.special.is_some())
+            {
+                forks_stack.push((i, fork));
+            }
         }
     }
-    sink.write_char('\n')?;
-    Ok(())
+    // A line that does not end in a `まで…` line ends with a line ending, which is a blank
+    // line after comments, as it always has been.
+    let mut blank = if closed {
+        false
+    } else {
+        sink.write_char('\n')?;
+        !open
+    };
+    while let Some((i, fork)) = forks_stack.pop() {
+        if !blank {
+            sink.write_char('\n')?;
+        }
+        sink.write_fmt(format_args!("変化：{}手\n", i))?;
+        blank = write_line(fork, i, sides, sink)?;
+    }
+    Ok(blank)
 }
 
 impl ToKi2 for JsonKifuFormat {
     fn to_ki2<W: Write>(&self, sink: &mut W) -> Result {
         write_header(&self.header, sink)?;
         write_initial(&self.initial, true, sink)?;
-        write_moves(&self.moves, sink)?;
+        write_moves(&self.moves, Sides::new(&self.initial), sink)?;
         Ok(())
     }
 }

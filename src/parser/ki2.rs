@@ -1,13 +1,13 @@
 use super::kakinoki::{
-    color_prefix, comment_line, move_comment_line, move_to, parse_without_moves, piece_kind,
-    special_word,
+    color_prefix, comment_line, merge_forks, move_comment_line, move_to, parse_without_moves,
+    piece_kind, special_word,
 };
 use crate::jkf::*;
-use crate::normalizer::initial_side_to_move;
+use crate::normalizer::{initial_side_to_move, side_to_move_at};
 use nom::branch::alt;
 use nom::bytes::complete::tag;
-use nom::character::complete::{digit1, line_ending, multispace0, not_line_ending};
-use nom::combinator::{all_consuming, map, opt, value};
+use nom::character::complete::{digit1, line_ending, multispace0, not_line_ending, one_of};
+use nom::combinator::{all_consuming, map, map_opt, map_res, opt, value};
 use nom::error::VerboseError;
 use nom::multi::{many0, many1};
 use nom::sequence::{delimited, pair, preceded, terminated, tuple};
@@ -186,6 +186,46 @@ fn moves<'a>(
     )
 }
 
+// Spaces within a line, the full-width one included.
+fn spaces(input: &str) -> IResult<&str, (), VerboseError<&str>> {
+    value((), many0(one_of(" \t\u{3000}")))(input)
+}
+
+// `変化：N手`, the header of a 変化 block, and N, the ply the block branches at. tsshogi
+// also takes an ASCII colon, and spaces around it.
+fn fork_header(input: &str) -> IResult<&str, usize, VerboseError<&str>> {
+    delimited(
+        tuple((spaces, tag("変化"), alt((tag("："), tag(":"))), spaces)),
+        map_res(digit1, str::parse),
+        tuple((tag("手"), spaces, line_ending)),
+    )(input)
+}
+
+// A 変化 block: its header, then the line that replaces the moves from that ply on, read
+// as the main line is, its `まで…` line included. KIF takes the ply from the number on a
+// block's first move line; KI2 moves carry no number, so it comes from the header.
+//
+// `initial` is the side to move in the initial position.
+fn fork<'a>(
+    initial: Color,
+) -> impl FnMut(&'a str) -> IResult<&'a str, (usize, Vec<MoveFormat>), VerboseError<&'a str>> {
+    move |input| {
+        let (input, ply) = preceded(multispace0, fork_header)(input)?;
+        // `moves` reads the comments before the first move into an entry for the initial
+        // position. A block has no such entry: JKF has no place for comments there, so
+        // a block with them is rejected rather than losing them, as is a block with no
+        // move or special to replace the move at its ply. A 反則勝ち token with no move
+        // before it in the block goes by the side to move at that ply.
+        let (input, v) = map_opt(moves(side_to_move_at(initial, ply)), |v| {
+            let mut v = v.into_iter();
+            let initial = v.next()?;
+            let v = v.collect::<Vec<_>>();
+            (initial.comments.is_none() && !v.is_empty()).then_some(v)
+        })(input)?;
+        Ok((input, (ply, v)))
+    }
+}
+
 pub(crate) fn parse(input: &str) -> IResult<&str, JsonKifuFormat, VerboseError<&str>> {
     // All of the input has to be read, as for KIF: `many0(single_move)` used to stop at
     // anything it could not take, and the rest of the file was dropped without a word.
@@ -193,7 +233,13 @@ pub(crate) fn parse(input: &str) -> IResult<&str, JsonKifuFormat, VerboseError<&
     all_consuming(terminated(
         |input| {
             let (input, mut jkf) = parse_without_moves(input)?;
-            let (input, v) = moves(initial_side_to_move(jkf.initial.as_ref()))(input)?;
+            let initial = initial_side_to_move(jkf.initial.as_ref());
+            // The 変化 blocks come after the main line and its `まで…` line. A block naming
+            // a ply the line it attaches to does not reach is an error, as for KIF.
+            let (input, v) = map_opt(
+                pair(moves(initial), many0(fork(initial))),
+                |(moves, forks)| merge_forks(moves, forks),
+            )(input)?;
             jkf.moves.extend(v);
             Ok((input, jkf))
         },
