@@ -261,6 +261,28 @@ mod tests {
     }
 
     #[test]
+    fn kif_fork_comments_before_the_first_move() {
+        // A fork has no `moves[0]`, so a comment or a bookmark between a 変化 header and
+        // the block's first move has nowhere to go in JKF. The comment was rejected, as
+        // KI2 rejects it; the bookmark was dropped without a word, and is rejected too.
+        let head = "手合割：平手\n手数----指手---------消費時間--\n   1 ７六歩(77)\n   2 ３四歩(33)\n\n変化：2手\n";
+        for line in ["*コメント", "&しおり"] {
+            let kif = format!("{head}{line}\n   2 ８四歩(83)\n");
+            let err = parse_kif_str(&kif).expect_err(line);
+            assert!(matches!(err, ParseError::Kif(_)), "{line}: {err:?}");
+        }
+        // After a move, a comment and a bookmark are that move's, in a block as in the
+        // main line, past a blank line too.
+        let kif = format!("{head}   2 ８四歩(83)\n*コメント\n&しおり\n\n&しおり2\n");
+        let jkf = parse_kif_str(&kif).unwrap_or_else(|e| panic!("{e}"));
+        let fork = &jkf.moves[2].forks.as_ref().expect("a fork at ply 2")[0];
+        let comments = ["コメント", "&しおり", "&しおり2"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(fork[0].comments, Some(comments));
+    }
+
+    #[test]
     fn kif_handicap_presets_round_trip() {
         use crate::converter::{ToCsa, ToKif};
 
@@ -562,6 +584,21 @@ mod tests {
         assert_eq!(with.to_csa_owned(), without.to_csa_owned());
         assert_eq!(with.to_ki2_owned(), without.to_ki2_owned());
         assert_eq!(with.to_usi_owned(), "startpos moves 7g7f 3c3d");
+
+        // An entry with both a move and a special is a move to `normalize`, which replays
+        // it and goes on, and to the KIF and CSA writers, which leave the special out. The
+        // KI2 writer ended the line there, with no `まで…` line, and dropped what came
+        // after it; it writes the move and goes on now, as they do.
+        let json = record(&format!(
+            r#"{{"move":{p76},"special":"TORYO"}},{{"move":{p34},"forks":[[{{"special":"CHUDAN"}}]]}}"#
+        ));
+        let jkf = parse_jkf_str(&json).expect("should parse");
+        assert_eq!(
+            jkf.to_ki2_owned(),
+            "▲７六歩 △３四歩\n\n変化：2手\nまで1手で中断\n"
+        );
+        let read = parse_ki2_str(&jkf.to_ki2_owned()).expect("should parse");
+        assert_eq!(tree(&read.moves[1..]), "▲76 △34(Chudan)");
 
         // `PresetOther` with no board has no position to write, in CSA or in USI.
         let jkf = JsonKifuFormat {
@@ -1255,6 +1292,12 @@ mod tests {
             // tsshogi also reads an ASCII colon, and spaces before 変化 and after the
             // colon.
             ("▲７六歩 △３四歩\n\n　変化: 2手 \n△８四歩\n", "▲76 △34(△84)"),
+            // `#` lines are comments, before a block as at the end of the record:
+            // json-kifu-format and tsshogi skip them there too.
+            (
+                "▲７六歩 △３四歩\n\n#c1\n変化：2手\n△８四歩\n#c2\n\n#c3\n変化：1手\n▲２六歩\n#c4\n",
+                "▲76(▲26) △34(△84)",
+            ),
             // A header need not follow a blank line: the first is issue #40's input.
             ("▲２六歩 △８四歩\n変化：2手\n△３四歩\n", "▲26 △84(△34)"),
             (
@@ -1276,6 +1319,18 @@ mod tests {
             (
                 "手合割：香落ち\n▲５四歩 △７六歩 ▲５二飛\n\n変化：2手\n△反則勝ち\n",
                 "△54 ▲76(IllegalActionWhite) △52",
+            ),
+            // With no move on the main line, the first block at ply 1 to open with a move
+            // shows which way the marks go, ▲ for 上手 here, as the main line's first move
+            // does otherwise. `normalize` has no move at ply 1 to turn the tree around by,
+            // so the record was rejected. A token in a later block goes by the same marks.
+            (
+                "手合割：香落ち\nまで0手で中断\n\n変化：1手\n▲５四歩 △７六歩\n\n変化：2手\n▲反則勝ち\n\n変化：1手\n▲３四歩\n",
+                "Chudan(△54 ▲76(IllegalActionWhite))(△34)",
+            ),
+            (
+                "手合割：香落ち\nまで0手で中断\n\n変化：1手\n△５四歩 ▲７六歩\n",
+                "Chudan(△54 ▲76)",
             ),
         ] {
             let jkf = parse_ki2_str(ki2).unwrap_or_else(|e| panic!("{ki2}: {e}"));
@@ -1617,6 +1672,11 @@ mod tests {
             ("a\r", &["a"]),
             ("x\n\ry", &["x", "", "y"]),
             ("&a\rb", &["&a", "b"]),
+            // A break at the very end only ends the comment, as tsshogi takes it. The
+            // empty line after it read back as one more comment, empty.
+            ("a\n", &["a"]),
+            ("a\r\n", &["a"]),
+            ("a\n\n", &["a", ""]),
         ] {
             let mut jkf = jkf.clone();
             jkf.moves[1].comments = Some(vec![String::from(comment)]);
@@ -1930,11 +1990,12 @@ mod tests {
             entry: Option<Entry>,
             forks: Vec<Vec<Node>>,
         }
-        // A line is played up to its first special, and written up to there in KI2.
+        // A line is played up to its first special, and written up to there in KI2. An
+        // entry with a move as well is that move.
         fn line(moves: &[MoveFormat]) -> Vec<Node> {
             let end = moves
                 .iter()
-                .position(|mf| mf.special.is_some())
+                .position(|mf| mf.move_.is_none() && mf.special.is_some())
                 .map_or(moves.len(), |i| i + 1);
             moves[..end]
                 .iter()

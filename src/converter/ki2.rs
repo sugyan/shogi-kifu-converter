@@ -29,6 +29,16 @@ pub trait ToKi2 {
     ///
     /// A value [`normalize`](JsonKifuFormat::normalize) would reject is written as far as
     /// KI2 can express it: a move entry with neither `move` nor `special` is left out.
+    ///
+    /// An entry with both a `move` and a `special` is written as its move, and the line
+    /// goes on: `normalize` replays it as a move, and the KIF and CSA writers write it so.
+    /// The special is left out.
+    ///
+    /// A special's comments go after its `まで…` line, as tsshogi writes them, and read
+    /// back onto it. json-kifu-format reads nothing after that line but 変化 blocks, so it
+    /// cannot read such a record, nor `…の入玉勝ち`, which it has no rule for; tsshogi and
+    /// this crate's parser read both. Before the `まで…` line they would read back as the
+    /// last move's.
     fn to_ki2<W: Write>(&self, sink: &mut W) -> Result;
 
     /// Returns `self`'s string representation.
@@ -165,10 +175,11 @@ fn write_line<W: Write>(
     sink: &mut W,
 ) -> std::result::Result<bool, Error> {
     // A KI2 record ends at its result, so the moves after a special cannot be written:
-    // they are not played, and written out they read back as played.
+    // they are not played, and written out they read back as played. An entry with a
+    // move as well is that move: see `ToKi2::to_ki2`.
     let end = moves
         .iter()
-        .position(|mf| mf.special.is_some())
+        .position(|mf| mf.move_.is_none() && mf.special.is_some())
         .map_or(moves.len(), |i| i + 1);
     // An entry with neither a move nor a special has nothing to write. `normalize`
     // rejects one, so only a value built by hand gets here: it is left out, and the plies

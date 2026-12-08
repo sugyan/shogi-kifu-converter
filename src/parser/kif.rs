@@ -225,9 +225,16 @@ fn entire_moves(
                 )),
                 main_moves,
             ),
-            // The lines before a 変化 block: its header, and whatever else no rule takes.
+            // The lines before a 変化 block: its header, and whatever else no rule takes,
+            // but for a bookmark. A block has no `moves[0]` to put a comment or a bookmark
+            // before its first move on, so either is rejected rather than lost: a `*`
+            // comment always was, as `not_move_line` does not read one, and a bookmark is
+            // now, where it was dropped without a word.
             many0(preceded(
-                many0(preceded(many0(blank_line), not_move_line)),
+                many0(preceded(
+                    many0(blank_line),
+                    preceded(not(tag("&")), not_move_line),
+                )),
                 moves_with_index,
             )),
         ),

@@ -226,6 +226,8 @@ impl JsonKifuFormat {
     /// and fills in what the source format left implicit (the from-square, `same`,
     /// `promote`, `capture`, `relative` and the total times), so that every parser hands
     /// back the same shape for the same game. What follows a special is not replayed.
+    /// Nor is `moves[0]`, which stands for the initial position and holds its comments: a
+    /// move, a special or forks there are left as they are, and the writers leave them out.
     ///
     /// The `parse_*` functions call this. A value built by hand, or deserialized without
     /// [`parse_jkf_str`](crate::parser::parse_jkf_str), should go through it before it is

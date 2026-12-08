@@ -209,8 +209,13 @@ pub(super) fn write_initial<W: Write>(
 /// ends the line it is on. The parsers end a line at `\n` or `\r\n` only, and stop at a
 /// `\r` before anything else, so a comment line with one did not read back, nor the
 /// record with it.
+///
+/// A comment that ends in a line break, `\n` or `\r\n`, ends there, as tsshogi writes
+/// one: the break does not start an empty `*` line, which would read back as one more
+/// comment.
 pub(super) fn write_comments<W: Write>(comments: &[String], sink: &mut W) -> Result {
     for comment in comments {
+        let comment = comment.strip_suffix('\n').unwrap_or(comment.as_str());
         let lines = comment
             .split('\n')
             .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'));
