@@ -226,6 +226,8 @@ impl JsonKifuFormat {
     /// and fills in what the source format left implicit (the from-square, `same`,
     /// `promote`, `capture`, `relative` and the total times), so that every parser hands
     /// back the same shape for the same game. What follows a special is not replayed.
+    /// Nor is `moves[0]`, which stands for the initial position and holds its comments: a
+    /// move, a special or forks there are left as they are, and the writers leave them out.
     ///
     /// The `parse_*` functions call this. A value built by hand, or deserialized without
     /// [`parse_jkf_str`](crate::parser::parse_jkf_str), should go through it before it is
@@ -339,6 +341,16 @@ pub(crate) fn initial_side_to_move(initial: Option<&Initial>) -> Color {
     initial
         .and_then(|initial| PartialPosition::try_from(initial).ok())
         .map_or(Color::Black, |pos| pos.side_to_move().into())
+}
+
+// The side to move at `ply`, when `first` moves at ply 1: what KIF and KI2 go by where a
+// line has no move to tell.
+pub(crate) fn side_to_move_at(first: Color, ply: usize) -> Color {
+    match (ply % 2 == 1, first) {
+        (true, side) => side,
+        (false, Color::Black) => Color::White,
+        (false, Color::White) => Color::Black,
+    }
 }
 
 fn normalize_initial(jkf: &mut JsonKifuFormat) -> Result<(), NormalizeError> {

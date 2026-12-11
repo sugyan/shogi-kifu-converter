@@ -407,6 +407,79 @@ pub(super) fn parse_without_moves(
     )(input)
 }
 
+/// How deep 変化 blocks may nest: a block that branches from a block that branches from
+/// another, and so on, this many lines past the main line. `normalize`, the writers and
+/// the drop of the tree all walk it by recursion, so a tree some thousands deep overflows
+/// the stack, and that aborts the process: no caller can catch it. Records people make
+/// stay far short of this. The docs of `parse_kif_str` and `parse_ki2_str` give the
+/// number.
+pub(super) const MAX_FORK_DEPTH: usize = 256;
+
+/// Attaches the 変化 blocks of a KIF or KI2 record, each `(ply, moves)` in the order the
+/// record gives them, to the moves they replace.
+///
+/// A block branches from the block before it, or from a line that one branched from: the
+/// nearest of them that starts at an earlier ply, the main line (at ply 0) last. That is
+/// the stack json-kifu-format keeps for both formats, and Kifu for Windows and tsshogi
+/// write the blocks in that order. So blocks at the same ply are alternatives to the same
+/// move, and go into its `forks` side by side, in the order they come. A fork of a
+/// block's first move is at the block's ply too, so it is written as a block at that ply
+/// and reads back as the block's sibling, after it: the text cannot tell the two apart.
+///
+/// `moves` is the main line, `moves[0]` included, so its index is the ply. A block has
+/// no `moves[0]`, so its index is the ply less the one it starts at.
+///
+/// Returns `None` if a block names a ply that the line it attaches to does not reach,
+/// ply 0 included: that is the initial position, which no move replaces. Also if the
+/// blocks nest deeper than [`MAX_FORK_DEPTH`].
+pub(super) fn merge_forks(
+    mut moves: Vec<MoveFormat>,
+    mut forks: Vec<(usize, Vec<MoveFormat>)>,
+) -> Option<Vec<MoveFormat>> {
+    fn attach(moves: &mut [MoveFormat], index: usize, fork: Vec<MoveFormat>) -> Option<()> {
+        let mf = moves.get_mut(index)?;
+        mf.forks.get_or_insert_with(Vec::new).push(fork);
+        Some(())
+    }
+
+    // How deep each block is, by json-kifu-format's stack itself: `chain` holds the plies
+    // of the blocks it is in, from the main line up, and the block's own. They are all
+    // measured before any is attached, so a tree too deep is not built even in part.
+    let mut chain = Vec::new();
+    for (ply, _) in &forks {
+        while chain.last().is_some_and(|p| p >= ply) {
+            chain.pop();
+        }
+        chain.push(*ply);
+        if chain.len() > MAX_FORK_DEPTH {
+            return None;
+        }
+    }
+
+    // From the last block back, so that a block has all of its own forks before it is
+    // moved into the line it attaches to. `stack` holds the blocks still to attach, the
+    // earliest on top. A block at the same ply as the one before it stays on the stack:
+    // it is that block's sibling, not its fork.
+    let mut stack = Vec::new();
+    while let Some(fork) = forks.pop() {
+        stack.push(fork);
+        if let Some((i, last)) = forks.last_mut() {
+            while stack.last().is_some_and(|(j, _)| j > i) {
+                if let Some((j, fork)) = stack.pop() {
+                    attach(last, j - *i, fork)?;
+                }
+            }
+        }
+    }
+    while let Some((i, fork)) = stack.pop() {
+        if i == 0 {
+            return None;
+        }
+        attach(&mut moves, i, fork)?;
+    }
+    Some(moves)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

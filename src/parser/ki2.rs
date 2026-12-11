@@ -1,13 +1,13 @@
 use super::kakinoki::{
-    color_prefix, comment_line, move_comment_line, move_to, parse_without_moves, piece_kind,
-    special_word,
+    color_prefix, comment_line, merge_forks, move_comment_line, move_to, parse_without_moves,
+    piece_kind, special_word,
 };
 use crate::jkf::*;
-use crate::normalizer::initial_side_to_move;
+use crate::normalizer::{initial_side_to_move, invert_colors, side_to_move_at};
 use nom::branch::alt;
 use nom::bytes::complete::tag;
-use nom::character::complete::{digit1, line_ending, multispace0, not_line_ending};
-use nom::combinator::{all_consuming, map, opt, value};
+use nom::character::complete::{digit1, line_ending, multispace0, not_line_ending, one_of};
+use nom::combinator::{all_consuming, consumed, map, map_opt, map_res, opt, value};
 use nom::error::VerboseError;
 use nom::multi::{many0, many1};
 use nom::sequence::{delimited, pair, preceded, terminated, tuple};
@@ -74,53 +74,74 @@ fn result_token(input: &str) -> IResult<&str, MoveSpecial, VerboseError<&str>> {
 
 // Shogi DB2's token aside, KI2 has no move line for how a game ended: the `まで…` line
 // that closes the record says it. A wording not listed here still closes the record,
-// since the moves are all there, but it gives no special.
+// since the moves are all there, but it gives no special. So a 変化 block that holds
+// nothing else is rejected, as an empty one is, and so is a block at the ply such a line
+// ends a line at, which that line then does not reach. JKF has no special for tsshogi's
+// 不戦勝, 不戦敗 or トライ, and json-kifu-format rejects any wording not listed here.
 //
-// Each wording names the side Kifu for Windows and tsshogi name for it, and the name is
-// read only for 反則勝ち, where JKF needs to know whose foul it was. json-kifu-format and
-// tsshogi read the others without it too.
-fn result_line(input: &str) -> IResult<&str, Option<MoveSpecial>, VerboseError<&str>> {
+// Each wording names the side Kifu for Windows and tsshogi name for it. The name is read
+// only for 反則勝ち, where JKF needs to know whose foul it was, and the side it names is
+// taken for the winner. json-kifu-format and tsshogi read none of the names: to them
+// 反則勝ち is a win for the side to move, whichever side the line names.
+//
+// With the special comes whether the line named the side by its role in a handicap game,
+// 上手 or 下手, rather than as 先手 or 後手: see `moves`.
+fn result_line(input: &str) -> IResult<&str, Option<(MoveSpecial, bool)>, VerboseError<&str>> {
     delimited(
         tuple((tag("まで"), digit1, tag("手"))),
         opt(alt((
-            value(
-                MoveSpecial::SpecialTimeUp,
-                tuple((tag("で時間切れにより"), color_prefix, tag("の勝ち"))),
-            ),
             // The winner is named, so the foul was the other side's.
             map(
-                delimited(tag("で"), color_prefix, tag("の反則勝ち")),
-                |winner| match winner {
-                    Color::Black => MoveSpecial::SpecialIllegalActionWhite,
-                    Color::White => MoveSpecial::SpecialIllegalActionBlack,
+                delimited(tag("で"), consumed(color_prefix), tag("の反則勝ち")),
+                |(name, winner)| {
+                    let special = match winner {
+                        Color::Black => MoveSpecial::SpecialIllegalActionWhite,
+                        Color::White => MoveSpecial::SpecialIllegalActionBlack,
+                    };
+                    (special, matches!(name, "上手" | "下手"))
                 },
             ),
-            value(
-                MoveSpecial::SpecialIllegalMove,
-                tuple((tag("で"), color_prefix, tag("の反則負け"))),
+            map(
+                alt((
+                    value(
+                        MoveSpecial::SpecialTimeUp,
+                        tuple((tag("で時間切れにより"), color_prefix, tag("の勝ち"))),
+                    ),
+                    value(
+                        MoveSpecial::SpecialIllegalMove,
+                        tuple((tag("で"), color_prefix, tag("の反則負け"))),
+                    ),
+                    value(
+                        MoveSpecial::SpecialKachi,
+                        tuple((tag("で"), color_prefix, tag("の入玉勝ち"))),
+                    ),
+                    value(
+                        MoveSpecial::SpecialToryo,
+                        tuple((tag("で"), color_prefix, tag("の勝ち"))),
+                    ),
+                    value(MoveSpecial::SpecialChudan, tag("で中断")),
+                    value(MoveSpecial::SpecialChudan, tag("で封じ手")),
+                    value(MoveSpecial::SpecialJishogi, tag("で持将棋")),
+                    value(MoveSpecial::SpecialSennichite, tag("で千日手")),
+                    value(MoveSpecial::SpecialFuzumi, tag("で不詰")),
+                    value(MoveSpecial::SpecialTsumi, pair(opt(tag("で")), tag("詰"))),
+                )),
+                |special| (special, false),
             ),
-            value(
-                MoveSpecial::SpecialKachi,
-                tuple((tag("で"), color_prefix, tag("の入玉勝ち"))),
-            ),
-            value(
-                MoveSpecial::SpecialToryo,
-                tuple((tag("で"), color_prefix, tag("の勝ち"))),
-            ),
-            value(MoveSpecial::SpecialChudan, tag("で中断")),
-            value(MoveSpecial::SpecialChudan, tag("で封じ手")),
-            value(MoveSpecial::SpecialJishogi, tag("で持将棋")),
-            value(MoveSpecial::SpecialSennichite, tag("で千日手")),
-            value(MoveSpecial::SpecialFuzumi, tag("で不詰")),
-            value(MoveSpecial::SpecialTsumi, pair(opt(tag("で")), tag("詰"))),
         ))),
         pair(not_line_ending, line_ending),
     )(input)
 }
 
-// `first` is the side to move in the initial position.
+// `side` is the side really to move at the line's first ply. `first` is the side the
+// marks have moving there, for a line with no move to show it: for the main line `side`
+// itself, as `normalize` turns nothing around then, and for a 変化 block the main line's
+// parity (see `parse`). The marks have the other side where a record marks its moves the
+// other way round: ▲ for 上手, who moves first in a handicap game, or for the first mover
+// of a board with White to move.
 fn moves<'a>(
     first: Color,
+    side: Color,
 ) -> impl FnMut(&'a str) -> IResult<&'a str, Vec<MoveFormat>, VerboseError<&'a str>> {
     map(
         tuple((
@@ -145,10 +166,29 @@ fn moves<'a>(
                 None => (None, Vec::new()),
             };
             after.extend(trailing.into_iter().flatten());
+            // `normalize` turns every colour of a record marked the other way round
+            // around, a foul's included. That is right for a foul whose side comes from
+            // the marks: the token's, or one a `まで…` line names as 先手 or 後手, which go
+            // by ▲ and △. 上手 and 下手 name the side outright, so the foul of a line
+            // naming one is turned around here first, to come out as named.
+            let inverted = v
+                .first()
+                .and_then(|mf| mf.move_)
+                .map_or(first, |mmf| mmf.color)
+                != side;
+            let made = made.flatten().map(|(special, role)| match special {
+                MoveSpecial::SpecialIllegalActionBlack if role && inverted => {
+                    MoveSpecial::SpecialIllegalActionWhite
+                }
+                MoveSpecial::SpecialIllegalActionWhite if role && inverted => {
+                    MoveSpecial::SpecialIllegalActionBlack
+                }
+                special => special,
+            });
             // The `まで…` line names the winner, so it is read over the token. The token's
             // 反則勝ち is a win for the side to move, on the foul of whoever moved last, or
-            // with no move yet, of the side the initial position does not have to move.
-            let special = made.flatten().or_else(|| match token? {
+            // with no move before it, of the side other than `first`.
+            let special = made.or_else(|| match token? {
                 MoveSpecial::SpecialIllegalActionBlack | MoveSpecial::SpecialIllegalActionWhite => {
                     let offender = match v.last().and_then(|mf| mf.move_) {
                         Some(mmf) => mmf.color,
@@ -186,6 +226,57 @@ fn moves<'a>(
     )
 }
 
+// Spaces within a line, the full-width one included.
+fn spaces(input: &str) -> IResult<&str, (), VerboseError<&str>> {
+    value((), many0(one_of(" \t\u{3000}")))(input)
+}
+
+// `変化：N手`, the header of a 変化 block, and N, the ply the block branches at. tsshogi
+// also takes an ASCII colon, and spaces before 変化 and after the colon.
+fn fork_header(input: &str) -> IResult<&str, usize, VerboseError<&str>> {
+    delimited(
+        tuple((spaces, tag("変化"), alt((tag("："), tag(":"))), spaces)),
+        map_res(digit1, str::parse),
+        tuple((tag("手"), spaces, line_ending)),
+    )(input)
+}
+
+// A 変化 block: its header, then the line that replaces the moves from that ply on, read
+// as the main line is, its `まで…` line included. KIF takes the ply from the number on a
+// block's first move line; KI2 moves carry no number, so it comes from the header.
+//
+// `#` comment lines may come before the header, as they may at the end of the record:
+// json-kifu-format and tsshogi skip them there too.
+//
+// `first` is the side the record's marks have moving at ply 1, and `initial` the side
+// really to move there: see `parse`.
+fn fork<'a>(
+    first: Color,
+    initial: Color,
+) -> impl FnMut(&'a str) -> IResult<&'a str, (usize, Vec<MoveFormat>), VerboseError<&'a str>> {
+    move |input| {
+        let (input, ply) = preceded(
+            many0(preceded(multispace0, comment_line)),
+            preceded(multispace0, fork_header),
+        )(input)?;
+        // `moves` reads the comments before the first move into an entry for the initial
+        // position. A block has no such entry: JKF has no place for comments there, so
+        // a block with them is rejected rather than losing them, as is a block with no
+        // move or special to replace the move at its ply. A 反則勝ち token with no move
+        // before it in the block goes by the side the marks have to move at that ply.
+        let (input, v) = map_opt(
+            moves(side_to_move_at(first, ply), side_to_move_at(initial, ply)),
+            |v| {
+                let mut v = v.into_iter();
+                let lead = v.next()?;
+                let v = v.collect::<Vec<_>>();
+                (lead.comments.is_none() && !v.is_empty()).then_some(v)
+            },
+        )(input)?;
+        Ok((input, (ply, v)))
+    }
+}
+
 pub(crate) fn parse(input: &str) -> IResult<&str, JsonKifuFormat, VerboseError<&str>> {
     // All of the input has to be read, as for KIF: `many0(single_move)` used to stop at
     // anything it could not take, and the rest of the file was dropped without a word.
@@ -193,7 +284,48 @@ pub(crate) fn parse(input: &str) -> IResult<&str, JsonKifuFormat, VerboseError<&
     all_consuming(terminated(
         |input| {
             let (input, mut jkf) = parse_without_moves(input)?;
-            let (input, v) = moves(initial_side_to_move(jkf.initial.as_ref()))(input)?;
+            let initial = initial_side_to_move(jkf.initial.as_ref());
+            // The 変化 blocks come after the main line and its `まで…` line. A block naming
+            // a ply the line it attaches to does not reach is an error, as for KIF.
+            let (input, v) = map_opt(
+                |start| {
+                    let (input, main) = moves(initial, initial)(start)?;
+                    // A block's marks go the way the main line's do. Where White is to
+                    // move at the start and the main line opens with ▲, as some records
+                    // mark a handicap game, `normalize` turns every colour in the tree
+                    // around, the blocks' included; the other way round, it rejects the
+                    // record. A 反則勝ち token that opens a block, whose mark is not read,
+                    // goes by the same parity, to be turned around with the rest.
+                    if let Some(mmf) = main.get(1).and_then(|mf| mf.move_) {
+                        let (input, forks) = many0(fork(mmf.color, initial))(input)?;
+                        return Ok((input, (main, forks, false)));
+                    }
+                    // A main line with no move has no mark to go by, and `normalize` turns
+                    // nothing around then. The first block at ply 1 to open with a move
+                    // shows which way the marks go, as the number on the first move line
+                    // does in KIF: where it has ▲ with White to move, the record is read
+                    // again with the marks the other way round, and turned around here.
+                    let (rest, forks) = many0(fork(initial, initial))(input)?;
+                    let marked = forks
+                        .iter()
+                        .filter(|(ply, _)| *ply == 1)
+                        .find_map(|(_, v)| v.first()?.move_)
+                        .map(|mmf| mmf.color);
+                    if initial == Color::White && marked == Some(Color::Black) {
+                        let (input, main) = moves(Color::Black, initial)(start)?;
+                        let (input, forks) = many0(fork(Color::Black, initial))(input)?;
+                        return Ok((input, (main, forks, true)));
+                    }
+                    Ok((rest, (main, forks, false)))
+                },
+                |(moves, forks, inverted)| {
+                    let mut moves = merge_forks(moves, forks)?;
+                    if inverted {
+                        invert_colors(moves.get_mut(1..).unwrap_or_default());
+                    }
+                    Some(moves)
+                },
+            )(input)?;
             jkf.moves.extend(v);
             Ok((input, jkf))
         },
@@ -371,7 +503,7 @@ mod tests {
                     ..Default::default()
                 }]
             )),
-            moves(Color::Black)("*comment\n")
+            moves(Color::Black, Color::Black)("*comment\n")
         );
         assert_eq!(
             Ok((
@@ -419,7 +551,7 @@ mod tests {
                     }
                 ]
             )),
-            moves(Color::Black)("▲６八銀 △３四歩 ▲５六歩")
+            moves(Color::Black, Color::Black)("▲６八銀 △３四歩 ▲５六歩")
         )
     }
 
@@ -466,7 +598,7 @@ mod tests {
                     },
                 ]
             )),
-            moves(Color::Black)(
+            moves(Color::Black, Color::Black)(
                 &r#"
 △７四歩
 *-2732
