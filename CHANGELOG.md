@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/sugyan/shogi-kifu-converter/compare/0.3.0...0.3.1) - 2026-12-11
+
+### Added
+
+- read and write 変化 blocks in KI2 ([#41](https://github.com/sugyan/shogi-kifu-converter/pull/41))
+
 ## [0.3.0](https://github.com/sugyan/shogi-kifu-converter/compare/0.2.2...0.3.0) - 2026-11-29
 
 ### Other
