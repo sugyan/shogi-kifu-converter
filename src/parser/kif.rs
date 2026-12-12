@@ -3,7 +3,7 @@ use super::kakinoki::{
     piece_kind, special_word,
 };
 use crate::jkf::*;
-use crate::normalizer::{initial_side_to_move, invert_colors};
+use crate::normalizer::{initial_side_to_move, invert_colors, invert_entry};
 use nom::branch::alt;
 use nom::bytes::complete::tag;
 use nom::character::complete::{digit1, line_ending, multispace0, not_line_ending, space0};
@@ -44,7 +44,8 @@ fn move_from(input: &str) -> IResult<&str, Option<PlaceFormat>, VerboseError<&st
 }
 
 fn move_special(input: &str) -> IResult<&str, MoveFormat, VerboseError<&str>> {
-    // 反則勝ち's side depends on the ply, so `move_line` settles it.
+    // 反則勝ち's side depends on the side to move, so `move_line` settles it, as it does a
+    // move's colour.
     map(special_word, |special| MoveFormat {
         special: Some(special),
         ..Default::default()
@@ -242,6 +243,27 @@ fn entire_moves(
     )(input)
 }
 
+// A special takes a ply number of its own but no turn, so after an odd number of them the
+// moves are the other side's from what the parity of their numbers says, and each such
+// entry is turned around: its move's colour, or the side of its 反則勝ち. They used to be
+// read by the parity alone, so a move after `中断` read back as the other side's.
+// `flipped` says whether the specials before `moves` are odd. A fork replaces the entry
+// it is attached to, so it counts the specials before that entry, as json-kifu-format
+// does, which replays the moves and leaves the side to move as it is at a special.
+fn turn_after_specials(moves: &mut [MoveFormat], mut flipped: bool) {
+    for mf in moves {
+        for fork in mf.forks.iter_mut().flatten() {
+            turn_after_specials(fork, flipped);
+        }
+        if flipped {
+            invert_entry(mf);
+        }
+        if mf.move_.is_none() {
+            flipped = !flipped;
+        }
+    }
+}
+
 pub(crate) fn parse(input: &str) -> IResult<&str, JsonKifuFormat, VerboseError<&str>> {
     // All of the input has to be read. A line no rule takes used to end the moves there,
     // and everything after it was dropped without a word. Only trailing whitespace and
@@ -252,8 +274,11 @@ pub(crate) fn parse(input: &str) -> IResult<&str, JsonKifuFormat, VerboseError<&
             |(mut jkf, (first, moves))| {
                 jkf.moves.extend(moves);
                 // The plies are coloured by the parity of their numbers, Black at the odd
-                // ones. `normalize` inverts them when White is to move and the move at ply
-                // 1 is coloured Black, which it is when the record numbers that ply odd. A
+                // ones, and then by the specials before them, which take a number but no
+                // turn.
+                turn_after_specials(jkf.moves.get_mut(1..).unwrap_or_default(), false);
+                // `normalize` inverts them when White is to move and the move at ply 1 is
+                // coloured Black, which it is when the record numbers that ply odd. A
                 // record that opens with a special has no move there to go by, so it is
                 // done here from the number: the side of a 反則勝ち, and the forks at that
                 // ply.

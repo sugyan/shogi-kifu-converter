@@ -84,6 +84,10 @@ pub fn parse_kif_file<P: AsRef<Path>>(path: P) -> Result<JsonKifuFormat, ParseEr
 /// Written as JKF, a tree more than about 40 deep does not read back with
 /// [`parse_jkf_str`], which takes forks no deeper.
 ///
+/// A special such as `中断` takes a ply number but not a turn: a move after it is played
+/// by the side whose turn it was before it. Moves after a special are kept but not
+/// played, as [`JsonKifuFormat::normalize`] tells.
+///
 /// # Errors
 ///
 /// This function returns [`ParseError`] if it fails to parse the string, or if its 変化
@@ -652,9 +656,10 @@ mod tests {
             assert_eq!(jkf.to_usi_owned(), "startpos moves 2g2f", "{first}");
         }
 
-        // A drop after a special keeps the `(0, 0)` mark the parsers give one, since
+        // A drop after a special kept the `(0, 0)` mark the parsers give one, since
         // `normalize` does not replay it, and the KIF writer wrote the mark as `(00)`,
-        // which is no square.
+        // which is no square. `normalize` takes the mark off such a drop now too, and the
+        // writer still writes one left on a value built by hand as `打`.
         use crate::converter::ToKif;
         let kif = "手合割：平手\n手数----指手---------消費時間--\n   1 ７六歩(77)\n   2 ３四歩(33)\n   3 中断\n   4 ５五角打\n";
         let jkf = parse_kif_str(kif).expect("should parse");
@@ -674,6 +679,115 @@ mod tests {
             let back = parse_ki2_str(&ki2).unwrap_or_else(|e| panic!("{ki2}: {e}"));
             assert_eq!(back.to_usi_owned(), jkf.to_usi_owned(), "{ki2}");
         }
+    }
+
+    #[test]
+    fn kif_moves_after_a_special() {
+        use crate::converter::{ToCsa, ToKif};
+        use crate::jkf::{Color, MoveFormat, MoveSpecial, PlaceFormat};
+
+        // A special takes a ply number of its own but no turn, and the KIF reader coloured
+        // each move by the parity of its number, so a move after one read back as the
+        // other side's (#42). Two specials in a row cancelled out. A fork counts the
+        // specials of the line it leaves, up to its ply, as json-kifu-format does.
+        let head = "手合割：平手\n手数----指手---------消費時間--\n";
+        for (moves, expected) in [
+            ("   1 投了\n   2 ７六歩(77)\n", "Toryo ▲76"),
+            ("   1 投了\n   2 中断\n   3 ７六歩(77)\n", "Toryo Chudan ▲76"),
+            (
+                "   1 ７六歩(77)\n   2 投了\n   3 中断\n   4 ３四歩(33)\n",
+                "▲76 Toryo Chudan △34",
+            ),
+            // A fork of an entry after a special.
+            (
+                "   1 ７六歩(77)\n   2 ３四歩(33)\n   3 中断\n   4 ２六歩(27)\n   5 ８四歩(83)\n\n変化：4手\n   4 ５六歩(57)\n   5 ５四歩(53)\n",
+                "▲76 △34 Chudan ▲26(▲56 △54) △84",
+            ),
+            // A fork of a special after a special counts the one before it only.
+            (
+                "   1 ７六歩(77)\n   2 中断\n   3 投了\n\n変化：3手\n   3 ３四歩(33)\n",
+                "▲76 Chudan Toryo(△34)",
+            ),
+        ] {
+            let kif = format!("{head}{moves}");
+            let jkf = parse_kif_str(&kif).unwrap_or_else(|e| panic!("{kif}: {e}"));
+            assert_eq!(tree(&jkf.moves[1..]), expected, "{kif}");
+            assert_eq!(jkf.to_kif_owned(), kif);
+        }
+
+        // 上手 moves first in a handicap game, and a special at ply 1 takes no turn either.
+        for (kif, expected) in [
+            (
+                "手合割：香落ち\n手数----指手---------消費時間--\n   1 ５四歩(53)\n   2 中断\n   3 ７六歩(77)\n",
+                "△54 Chudan ▲76",
+            ),
+            (
+                "手合割：香落ち\n手数----指手---------消費時間--\n   1 中断\n   2 ５四歩(53)\n",
+                "Chudan △54",
+            ),
+        ] {
+            let jkf = parse_kif_str(kif).unwrap_or_else(|e| panic!("{kif}: {e}"));
+            assert_eq!(tree(&jkf.moves[1..]), expected, "{kif}");
+            assert_eq!(jkf.to_kif_owned(), kif);
+        }
+
+        // The issue's records. A CSA move after `%CHUDAN` came back from KIF as the other
+        // side's, and a JKF move after a special as well.
+        let csa = "V2.2\nPI\n+\n+7776FU\n-3334FU\n%CHUDAN\n+0055KA\n";
+        let kif = parse_csa_str(csa).expect("should parse").to_kif_owned();
+        assert!(kif.ends_with("   3 中断\n   4 ５五角打\n"), "{kif}");
+        let jkf = parse_kif_str(&kif).unwrap_or_else(|e| panic!("{kif}: {e}"));
+        assert_eq!(tree(&jkf.moves[1..]), "▲76 △34 Chudan ▲55");
+        assert!(jkf.to_csa_owned().ends_with("%CHUDAN\n+0055KA\n"));
+        let p76 = r#"{"color":0,"from":{"x":7,"y":7},"to":{"x":7,"y":6},"piece":"FU"}"#;
+        let json =
+            format!(r#"{{"header":{{}},"moves":[{{}},{{"special":"TORYO"}},{{"move":{p76}}}]}}"#);
+        let kif = parse_jkf_str(&json).expect("should parse").to_kif_owned();
+        assert!(kif.ends_with("   1 投了\n   2 ７六歩(77)\n"), "{kif}");
+        let jkf = parse_kif_str(&kif).unwrap_or_else(|e| panic!("{kif}: {e}"));
+        assert_eq!(tree(&jkf.moves[1..]), "Toryo ▲76");
+
+        // 反則勝ち is a win for the side to move, which a special does not change: here
+        // White, on Black's foul. The KIF writer went by the parity too, and wrote it as
+        // 反則負け.
+        let kif = format!("{head}   1 ７六歩(77)\n   2 中断\n   3 反則勝ち\n");
+        let jkf = parse_kif_str(&kif).unwrap_or_else(|e| panic!("{kif}: {e}"));
+        assert_eq!(
+            jkf.moves[3].special,
+            Some(MoveSpecial::SpecialIllegalActionBlack)
+        );
+        assert_eq!(jkf.to_kif_owned(), kif);
+
+        // A drop after a special kept the `(0, 0)` mark the parsers give one, which
+        // `normalize` takes off only the moves it replays, and JKF written from it had the
+        // mark for a from-square. It comes off the moves after a special now, in forks
+        // within forks too.
+        let kif = format!(
+            "{head}   1 ７六歩(77)\n   2 ３四歩(33)\n   3 ２二角成(88)\n   4 同　銀(31)\n   5 中断\n   6 ５五角打\n\n変化：6手\n   6 ４五角打\n   7 ８四歩(83)\n\n変化：7手\n   7 ５五角打\n"
+        );
+        let jkf = parse_kif_str(&kif).unwrap_or_else(|e| panic!("{kif}: {e}"));
+        assert_eq!(
+            tree(&jkf.moves[1..]),
+            "▲76 △34 ▲22 △22 Chudan ▲55(▲45 △84(△55))"
+        );
+        assert_eq!(jkf.to_kif_owned(), kif);
+        fn marks(moves: &[MoveFormat]) -> usize {
+            moves
+                .iter()
+                .map(|mf| {
+                    let mark = mf
+                        .move_
+                        .is_some_and(|mmf| mmf.from == Some(PlaceFormat { x: 0, y: 0 }));
+                    usize::from(mark) + mf.forks.iter().flatten().map(|f| marks(f)).sum::<usize>()
+                })
+                .sum()
+        }
+        assert_eq!(marks(&jkf.moves), 0);
+        let jkf = parse_csa_str(csa).expect("should parse");
+        assert_eq!(marks(&jkf.moves), 0);
+        assert_eq!(jkf.moves[4].move_.map(|mmf| mmf.color), Some(Color::Black));
+        let json = serde_json::to_string(&jkf).expect("serializes");
+        assert!(!json.contains(r#""from":{"x":0"#), "{json}");
     }
 
     #[test]
