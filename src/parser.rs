@@ -134,6 +134,9 @@ pub fn parse_ki2_file<P: AsRef<Path>>(path: P) -> Result<JsonKifuFormat, ParseEr
 /// The `変化：N手` blocks after the main line are read into the `forks` of the moves they
 /// replace, as for KIF, and may nest as deep: see [`parse_kif_str`].
 ///
+/// The spaces between the moves, and on the lines between them, may be full-width
+/// (U+3000) as well as ASCII, as tsshogi reads them. The header lines take ASCII ones only.
+///
 /// # Errors
 ///
 /// This function returns [`ParseError`] if it fails to parse the string, or if its 変化
@@ -1008,6 +1011,62 @@ mod tests {
         // A blank line between moves does not end the game.
         let jkf = parse_ki2_str("▲２六歩\n\n△８四歩\n").expect("should parse");
         assert_eq!(jkf.moves.len(), 3);
+    }
+
+    #[test]
+    fn ki2_full_width_spaces() {
+        use crate::jkf::{MoveSpecial::SpecialToryo, Preset};
+
+        // A full-width space, U+3000, between two moves, after the last move of a line or
+        // on a line of its own was unread input, and the record was rejected (#46), where
+        // tsshogi reads it. The escapes are on purpose: the issue's table shows ASCII
+        // spaces, which were always read.
+        let plain = parse_ki2_str("▲７六歩 △３四歩\n").expect("should parse");
+        for ki2 in [
+            "▲７六歩\u{3000}△３四歩\n",
+            "▲７六歩 △３四歩\u{3000}\n",
+            "▲７六歩\u{3000}△３四歩\u{3000}\n",
+            "▲７六歩\u{3000}△３四歩\r\n",
+            "▲７六歩\n\u{3000}\n△３四歩\n",
+            "▲７六歩 △３四歩\n\u{3000}",
+            // tsshogi's move lines may start with them.
+            "\u{3000}▲７六歩\n\u{3000}\u{3000}△３四歩\n",
+        ] {
+            let jkf = parse_ki2_str(ki2).unwrap_or_else(|e| panic!("{ki2:?}: {e}"));
+            assert_eq!(jkf, plain, "{ki2:?}");
+        }
+        for ki2 in [
+            "▲７六歩 △３四歩\n\n\u{3000}\n変化：2手\n△８四歩\n",
+            "▲７六歩 △３四歩\n\u{3000}#c\n変化：2手\n△８四歩\n",
+        ] {
+            let jkf = parse_ki2_str(ki2).unwrap_or_else(|e| panic!("{ki2:?}: {e}"));
+            assert_eq!(tree(&jkf.moves[1..]), "▲76 △34(△84)", "{ki2:?}");
+        }
+        let comments = |v: &[&str]| Some(v.iter().map(|&s| String::from(s)).collect());
+        let jkf = parse_ki2_str("▲７六歩\u{3000}*c\n△３四歩\n").expect("should parse");
+        assert_eq!(tree(&jkf.moves[1..]), "▲76 △34");
+        assert_eq!(jkf.moves[1].comments, comments(&["c"]));
+        let jkf =
+            parse_ki2_str("▲７六歩 △３四歩\n\u{3000}まで2手で後手の勝ち\n").expect("should parse");
+        assert_eq!(jkf.moves[3].special, Some(SpecialToryo));
+        let jkf = parse_ki2_str("手合割：香落ち\n\u{3000}\n△５四歩\n").expect("should parse");
+        assert_eq!(jkf.initial.map(|i| i.preset), Some(Preset::PresetKY));
+        assert_eq!(tree(&jkf.moves[1..]), "△54");
+        // One at the end of a comment line is the comment's.
+        let jkf = parse_ki2_str("▲７六歩\n*c\u{3000}\n").expect("should parse");
+        assert_eq!(jkf.moves[1].comments, comments(&["c\u{3000}"]));
+
+        // Within a move, or among the header lines, it is still unread input, as a blank
+        // line among the header lines is.
+        for ki2 in [
+            "▲\u{3000}７六歩\n",
+            "▲７六\u{3000}歩\n",
+            "先手：A\n\u{3000}\n後手：B\n▲７六歩\n",
+            "先手：A\n\n後手：B\n▲７六歩\n",
+        ] {
+            let err = parse_ki2_str(ki2).expect_err(ki2);
+            assert!(matches!(err, ParseError::Ki2(_)), "{ki2:?}: {err:?}");
+        }
     }
 
     #[test]

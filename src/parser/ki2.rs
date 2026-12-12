@@ -5,8 +5,8 @@ use super::kakinoki::{
 use crate::jkf::*;
 use crate::normalizer::{initial_side_to_move, invert_colors, side_to_move_at};
 use nom::branch::alt;
-use nom::bytes::complete::tag;
-use nom::character::complete::{digit1, line_ending, multispace0, not_line_ending, one_of};
+use nom::bytes::complete::{tag, take_while};
+use nom::character::complete::{digit1, line_ending, not_line_ending, one_of};
 use nom::combinator::{all_consuming, consumed, map, map_opt, map_res, opt, value};
 use nom::error::VerboseError;
 use nom::multi::{many0, many1};
@@ -38,7 +38,7 @@ fn single_move(input: &str) -> IResult<&str, MoveFormat, VerboseError<&str>> {
             ))),
             opt(alt((value(true, tag("成")), value(false, tag("不成"))))),
             // A comment may come after a blank line, or indented, as in KIF.
-            opt(many1(preceded(multispace0, move_comment_line))),
+            opt(many1(preceded(separators, move_comment_line))),
         )),
         |(c, to, kind, relative, promote, comments)| {
             // To disambiguate `Normal` move or `Drop` move, "打" will be parsed as `Some(PlaceFormat { x: 0, y: 0 })`
@@ -145,20 +145,17 @@ fn moves<'a>(
 ) -> impl FnMut(&'a str) -> IResult<&'a str, Vec<MoveFormat>, VerboseError<&'a str>> {
     map(
         tuple((
-            opt(many1(preceded(multispace0, move_comment_line))),
+            opt(many1(preceded(separators, move_comment_line))),
             // A blank line between moves does not end the game.
-            many0(preceded(multispace0, single_move)),
+            many0(preceded(separators, single_move)),
             // Comments after the token are the special's.
             opt(preceded(
-                multispace0,
-                pair(
-                    result_token,
-                    many0(preceded(multispace0, move_comment_line)),
-                ),
+                separators,
+                pair(result_token, many0(preceded(separators, move_comment_line))),
             )),
-            opt(preceded(multispace0, result_line)),
+            opt(preceded(separators, result_line)),
             // tsshogi writes a special's comments after the `まで…` line.
-            opt(many1(preceded(multispace0, move_comment_line))),
+            opt(many1(preceded(separators, move_comment_line))),
         )),
         move |(comments, mut v, token, made, trailing)| {
             let (token, mut after) = match token {
@@ -231,6 +228,15 @@ fn spaces(input: &str) -> IResult<&str, (), VerboseError<&str>> {
     value((), many0(one_of(" \t\u{3000}")))(input)
 }
 
+// What may come between the moves and the lines of a record: whitespace and line endings,
+// the full-width space included. It used to be nom's `multispace0`, which takes ASCII
+// whitespace only, so a full-width space between two moves, after the last move of a line
+// or on a line of its own was unread input, and the record was rejected. tsshogi reads
+// all three. The header lines, which KIF shares, still take none.
+fn separators(input: &str) -> IResult<&str, &str, VerboseError<&str>> {
+    take_while(|c| matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{3000}'))(input)
+}
+
 // `変化：N手`, the header of a 変化 block, and N, the ply the block branches at. tsshogi
 // also takes an ASCII colon, and spaces before 変化 and after the colon.
 fn fork_header(input: &str) -> IResult<&str, usize, VerboseError<&str>> {
@@ -256,8 +262,8 @@ fn fork<'a>(
 ) -> impl FnMut(&'a str) -> IResult<&'a str, (usize, Vec<MoveFormat>), VerboseError<&'a str>> {
     move |input| {
         let (input, ply) = preceded(
-            many0(preceded(multispace0, comment_line)),
-            preceded(multispace0, fork_header),
+            many0(preceded(separators, comment_line)),
+            preceded(separators, fork_header),
         )(input)?;
         // `moves` reads the comments before the first move into an entry for the initial
         // position. A block has no such entry: JKF has no place for comments there, so
@@ -329,7 +335,7 @@ pub(crate) fn parse(input: &str) -> IResult<&str, JsonKifuFormat, VerboseError<&
             jkf.moves.extend(v);
             Ok((input, jkf))
         },
-        pair(many0(preceded(multispace0, comment_line)), multispace0),
+        pair(many0(preceded(separators, comment_line)), separators),
     ))(input)
 }
 
