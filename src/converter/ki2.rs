@@ -201,7 +201,7 @@ fn write_line<W: Write>(
                 Color::Black => sink.write_char('▲')?,
                 Color::White => sink.write_char('△')?,
             }
-            if mv.same.is_some() {
+            if mv.same == Some(true) {
                 sink.write_str("同")?;
             } else {
                 write_sanyou_suji(mv.to.x, sink)?;

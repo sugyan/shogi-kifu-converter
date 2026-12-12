@@ -469,7 +469,9 @@ fn normalize_move(
     ) {
         return Err(NormalizeError::InvalidColor);
     }
-    if mmf.same.is_some() {
+    // JKF's `same` says 同 only when it is `true`. Any value used to, `false` included, and
+    // the move was played to the square of the move before it.
+    if mmf.same == Some(true) {
         mmf.to = pos
             .last_move()
             .map(|mv| PlaceFormat {
@@ -547,6 +549,10 @@ fn normalize_move(
         }
         mmf.promote = None;
         mmf.capture = None;
+        // A drop is never 同: the square of the move before it holds the piece that moved
+        // there. So `same` is `None`, as for any other move that is not, rather than a
+        // `false` the record gave.
+        mmf.same = None;
     }
     let mv = match shogi_core::Move::try_from(&*mmf) {
         Ok(mv) => mv,

@@ -11,7 +11,7 @@ use nom::error::convert_error;
 use nom::Finish;
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::Read;
 use std::path::Path;
 
 /// Parses a CSA file to [`jkf::JsonKifuFormat`](crate::jkf::JsonKifuFormat)
@@ -28,16 +28,27 @@ pub fn parse_csa_file<P: AsRef<Path>>(path: P) -> Result<JsonKifuFormat, ParseEr
 
 /// Parses a CSA formatted string to [`jkf::JsonKifuFormat`](crate::jkf::JsonKifuFormat)
 ///
+/// One byte order mark (U+FEFF) at the start of the string is skipped.
+///
 /// # Errors
 ///
 /// This function returns [`ParseError`] if it fails to parse the string.
 pub fn parse_csa_str(s: &str) -> Result<JsonKifuFormat, ParseError> {
-    let mut jkf = JsonKifuFormat::try_from(csa::parse_csa(s)?)?;
+    let mut jkf = JsonKifuFormat::try_from(csa::parse_csa(without_bom(s))?)?;
     if let Err(err) = jkf.normalize() {
         Err(ParseError::Normalize(err.to_string()))
     } else {
         Ok(jkf)
     }
+}
+
+// One byte order mark at the start of the input, which some editors save UTF-8 text with.
+// It is not part of the record, and the `parse_*_str` functions used to read it as the
+// start of the first line, so that a header there was misread or lost: a handicap on a
+// `手合割` line, for one. The `parse_*_file` functions that decode the file with
+// encoding_rs already took it off.
+fn without_bom(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
 }
 
 // The KIF and KI2 grammars read whole lines, each ending in a line ending, and reject
@@ -88,6 +99,8 @@ pub fn parse_kif_file<P: AsRef<Path>>(path: P) -> Result<JsonKifuFormat, ParseEr
 /// by the side whose turn it was before it. Moves after a special are kept but not
 /// played, as [`JsonKifuFormat::normalize`] tells.
 ///
+/// One byte order mark (U+FEFF) at the start of the string is skipped.
+///
 /// # Errors
 ///
 /// This function returns [`ParseError`] if it fails to parse the string, or if a 変化
@@ -97,7 +110,9 @@ pub fn parse_kif_file<P: AsRef<Path>>(path: P) -> Result<JsonKifuFormat, ParseEr
 /// which aborts the process. The [`ParseError::Kif`] for such a block names the reason,
 /// and points at the block's first move line, whose number is the ply.
 pub fn parse_kif_str(s: &str) -> Result<JsonKifuFormat, ParseError> {
-    let s = with_final_line_ending(s);
+    // `convert_error` finds the line from where the error is in the string the grammar
+    // read, so it gets that one, with no byte order mark and a final line ending.
+    let s = with_final_line_ending(without_bom(s));
     match kif::parse(&s).finish() {
         Ok((_, mut jkf)) => {
             if let Err(err) = jkf.normalize() {
@@ -144,13 +159,15 @@ pub fn parse_ki2_file<P: AsRef<Path>>(path: P) -> Result<JsonKifuFormat, ParseEr
 /// The spaces between the moves, and on the lines between them, may be full-width
 /// (U+3000) as well as ASCII, as tsshogi reads them. The header lines take ASCII ones only.
 ///
+/// One byte order mark (U+FEFF) at the start of the string is skipped.
+///
 /// # Errors
 ///
 /// This function returns [`ParseError`] if it fails to parse the string, or if a 変化
 /// block attaches to nothing, as for KIF. The [`ParseError::Ki2`] for such a block names
 /// the reason, and points at the block's `変化：N手` line.
 pub fn parse_ki2_str(s: &str) -> Result<JsonKifuFormat, ParseError> {
-    let s = with_final_line_ending(s);
+    let s = with_final_line_ending(without_bom(s));
     match ki2::parse(&s).finish() {
         Ok((_, mut jkf)) => {
             if let Err(err) = jkf.normalize() {
@@ -166,15 +183,21 @@ pub fn parse_ki2_str(s: &str) -> Result<JsonKifuFormat, ParseError> {
 /// Parses a JSON file to [`jkf::JsonKifuFormat`](crate::jkf::JsonKifuFormat)
 ///
 /// A move with no `from` is a drop, as JKF specifies, whether or not it is marked 打.
+/// One UTF-8 byte order mark at the start of the file is skipped.
 ///
 /// # Errors
 ///
-/// This function returns [`ParseError`] if it fails to parse the file, or if its forks
-/// nest more than about 40 deep: serde_json, which reads it, stops at JSON nested 128
-/// deep, and each fork nests it three deeper.
+/// This function returns [`ParseError`] if it fails to read or parse the file, or if its
+/// forks nest more than about 40 deep: serde_json, which reads it, stops at JSON nested
+/// 128 deep, and each fork nests it three deeper.
 pub fn parse_jkf_file<P: AsRef<Path>>(path: P) -> Result<JsonKifuFormat, ParseError> {
-    let file = File::open(&path)?;
-    let mut jkf = serde_json::from_reader::<_, JsonKifuFormat>(BufReader::new(file))?;
+    let mut file = File::open(&path)?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    // serde_json takes no byte order mark, and reads the bytes, so that it still reports
+    // text that is not UTF-8. A file that starts with one used to be an error.
+    let bytes = buf.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&buf);
+    let mut jkf = serde_json::from_slice::<JsonKifuFormat>(bytes)?;
     if let Err(err) = jkf.normalize_jkf() {
         Err(ParseError::Normalize(err.to_string()))
     } else {
@@ -185,13 +208,14 @@ pub fn parse_jkf_file<P: AsRef<Path>>(path: P) -> Result<JsonKifuFormat, ParseEr
 /// Parses a JSON string to [`jkf::JsonKifuFormat`](crate::jkf::JsonKifuFormat)
 ///
 /// A move with no `from` is a drop, as JKF specifies, whether or not it is marked 打.
+/// One byte order mark (U+FEFF) at the start of the string is skipped.
 ///
 /// # Errors
 ///
 /// This function returns [`ParseError`] if it fails to parse the string, or if its forks
 /// nest more than about 40 deep, as for [`parse_jkf_file`].
 pub fn parse_jkf_str(s: &str) -> Result<JsonKifuFormat, ParseError> {
-    let mut jkf = serde_json::from_str::<JsonKifuFormat>(s)?;
+    let mut jkf = serde_json::from_str::<JsonKifuFormat>(without_bom(s))?;
     if let Err(err) = jkf.normalize_jkf() {
         Err(ParseError::Normalize(err.to_string()))
     } else {
@@ -204,7 +228,7 @@ mod tests {
     use super::*;
     use serde_json::Value;
     use std::ffi::OsStr;
-    use std::io::Result;
+    use std::io::{BufReader, Result};
 
     // A line and its forks in brief, to compare the shape of what was read: a move as its
     // mark and square, a special by name, and each fork in brackets after the entry it
@@ -2551,6 +2575,155 @@ mod tests {
             assert_eq!(jkf.moves[1].move_.map(|m| m.from), Some(None), "{golds}");
             let kif = jkf.to_kif_owned();
             assert!(kif.ends_with("   1 ５八金打\n"), "{kif}");
+        }
+    }
+
+    #[test]
+    fn jkf_same_false_is_not_dou() {
+        use crate::converter::{ToKi2, ToKif};
+
+        // JKF's `same` says 同 only when it is `true`. Any value did, so a move marked
+        // `false` was played to the square of the move before it: on the first move there
+        // is none, and the record was rejected with "No previous move"; on a later move or
+        // a drop the move was another, which the position rejected, or a different game.
+        let line = |moves: &[&str]| {
+            format!(
+                r#"{{"header":{{}},"moves":[{{}},{}]}}"#,
+                moves
+                    .iter()
+                    .map(|mv| format!(r#"{{"move":{mv}}}"#))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        };
+        let p76 =
+            r#"{"color":0,"from":{"x":7,"y":7},"to":{"x":7,"y":6},"piece":"FU","same":false}"#;
+        let p34 =
+            r#"{"color":1,"from":{"x":3,"y":3},"to":{"x":3,"y":4},"piece":"FU","same":false}"#;
+        let b22 =
+            r#"{"color":0,"from":{"x":8,"y":8},"to":{"x":2,"y":2},"piece":"KA","promote":true}"#;
+        let s22 = r#"{"color":1,"from":{"x":3,"y":1},"to":{"x":2,"y":2},"piece":"GI","same":true}"#;
+        let b45 = r#"{"color":0,"to":{"x":4,"y":5},"piece":"KA","same":false}"#;
+        for (moves, expected) in [
+            (vec![p76], "▲76"),
+            (vec![p76, p34], "▲76 △34"),
+            (vec![p76, p34, b22, s22, b45], "▲76 △34 ▲22 △22 ▲45"),
+        ] {
+            let json = line(&moves);
+            let jkf = parse_jkf_str(&json).unwrap_or_else(|e| panic!("{json}: {e}"));
+            assert_eq!(tree(&jkf.moves[1..]), expected, "{json}");
+            // `normalize` puts `None` for a move that is not 同, as for any other.
+            let same = jkf.moves[1..]
+                .iter()
+                .map(|mf| mf.move_.and_then(|mmf| mmf.same))
+                .collect::<Vec<_>>();
+            let mut dou = vec![None; moves.len()];
+            if moves.len() > 3 {
+                dou[3] = Some(true);
+            }
+            assert_eq!(same, dou, "{json}");
+        }
+
+        // The writers write 同 only for `true` too, in a value built by hand that has not
+        // been through `normalize`.
+        let mut jkf = parse_kif_str(
+            "手合割：平手\n手数----指手---------消費時間--\n   1 ７六歩(77)\n   2 ３四歩(33)\n",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        if let Some(mmf) = &mut jkf.moves[2].move_ {
+            mmf.same = Some(false);
+        }
+        let kif = jkf.to_kif_owned();
+        assert!(kif.contains("   2 ３四歩(33)"), "{kif}");
+        let ki2 = jkf.to_ki2_owned();
+        assert!(ki2.contains("△３四歩"), "{ki2}");
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_is_skipped() {
+        use crate::jkf::{Kind, Preset};
+        use std::path::PathBuf;
+
+        // `parse_*_str` read a byte order mark as the start of the first line, so that a
+        // header there was misread or lost: `\u{feff}手合割：香落ち` lost the handicap.
+        // JKF was rejected, from a file too, as serde_json takes none.
+        let bom = |s: &str| format!("\u{feff}{s}");
+        let csa = "V2.2\nPI82HI22KA\n+\n+7776FU\n";
+        let kif = "手合割：香落ち\n手数----指手---------消費時間--\n   1 ５四歩(53)\n";
+        let ki2 = "手合割：香落ち\n△５四歩\n";
+        let json = r#"{"header":{},"initial":{"preset":"KY"},"moves":[{},{"move":{"color":1,"from":{"x":5,"y":3},"to":{"x":5,"y":4},"piece":"FU"}}]}"#;
+        for (s, parse) in [
+            (csa, parse_csa_str as fn(&str) -> _),
+            (kif, parse_kif_str),
+            (ki2, parse_ki2_str),
+            (json, parse_jkf_str),
+        ] {
+            let expected = parse(s).unwrap_or_else(|e| panic!("{s}: {e}"));
+            let read = parse(&bom(s)).unwrap_or_else(|e| panic!("{s}: {e}"));
+            assert_eq!(read, expected, "{s}");
+        }
+        let jkf = parse_kif_str(&bom(kif)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(jkf.initial.map(|i| i.preset), Some(Preset::PresetKY));
+        let jkf = parse_csa_str(&bom(csa)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(jkf.moves[1].move_.map(|mmf| mmf.piece), Some(Kind::FU));
+        // Only one is skipped: a second is the start of the first line, as before.
+        assert!(parse_kif_str(&bom(&bom(kif))).is_err());
+
+        // An error points at the same place with the mark as without it, a last line with
+        // no line ending included, which the parser adds.
+        for (s, parse, at) in [
+            (
+                "▲２六歩 △８四歩\n投了",
+                parse_ki2_str as fn(&str) -> _,
+                "at line 2",
+            ),
+            (
+                "手合割：平手\n   1 ７六歩(77)\n   2 ３四歩(3",
+                parse_kif_str,
+                "at line 3",
+            ),
+        ] {
+            let message = |s: &str| match parse(s) {
+                Err(ParseError::Kif(message) | ParseError::Ki2(message)) => message,
+                other => panic!("{s}: {other:?}"),
+            };
+            let expected = message(s);
+            assert!(expected.contains(at), "{expected}");
+            assert_eq!(message(&bom(s)), expected, "{s}");
+        }
+
+        // The files: JKF is read as bytes, and the mark taken off them, and CSA goes
+        // through `parse_csa_str`. A KIF or KI2 file is decoded with encoding_rs, which
+        // took it off already.
+        let dir = std::env::temp_dir();
+        let id = std::process::id();
+        for (name, content, parse) in [
+            (
+                format!("shogi-kifu-converter-{id}-bom.jkf"),
+                bom(json),
+                parse_jkf_file::<PathBuf> as fn(PathBuf) -> _,
+            ),
+            (
+                format!("shogi-kifu-converter-{id}-bom.csa"),
+                bom(csa),
+                parse_csa_file::<PathBuf>,
+            ),
+            (
+                format!("shogi-kifu-converter-{id}-bom.kifu"),
+                bom(kif),
+                parse_kif_file::<PathBuf>,
+            ),
+        ] {
+            let path = dir.join(&name);
+            std::fs::write(&path, &content).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let read = parse(path.clone());
+            std::fs::remove_file(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let read = read.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let expected = [parse_jkf_str, parse_csa_str, parse_kif_str]
+                .iter()
+                .find_map(|parse| parse(&content).ok())
+                .unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(read, expected, "{name}");
         }
     }
 

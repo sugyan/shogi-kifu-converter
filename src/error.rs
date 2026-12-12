@@ -27,7 +27,7 @@ pub enum NormalizeError {
     /// Couldn't disambiguate the [`jkf::MoveMoveFormat.from`](crate::jkf::MoveMoveFormat::from)
     #[error("Move `from` is ambiguous: {0:?}")]
     AmbiguousMoveFrom(Vec<shogi_core::Square>),
-    /// [`shogi_core::PartialPosition::last_move()`] is required if [`jkf::MoveMoveFormat::same`](crate::jkf::MoveMoveFormat::same) is not `None`
+    /// [`shogi_core::PartialPosition::last_move()`] is required if [`jkf::MoveMoveFormat::same`](crate::jkf::MoveMoveFormat::same) is `Some(true)`
     #[error("No previous move")]
     NoLastMove,
     /// There are no pieces at the [`shogi_core::Square`]

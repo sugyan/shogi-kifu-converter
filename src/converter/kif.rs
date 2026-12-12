@@ -130,7 +130,7 @@ fn write_move_lines<W: Write>(
         sink.write_fmt(format_args!("{:4} ", i))?;
         let mut offset = 0;
         if let Some(mv) = &mf.move_ {
-            if mv.same.is_some() {
+            if mv.same == Some(true) {
                 sink.write_str("同　")?;
             } else {
                 write_sanyou_suji(mv.to.x, sink)?;
