@@ -226,6 +226,18 @@ mod tests {
     }
 
     #[test]
+    fn normalize_error_message() {
+        // It read `Faield to normalize: …` (#44).
+        let kif = "手合割：平手\n手数----指手---------消費時間--\n   1 ３四歩(33)\n";
+        let err = parse_kif_str(kif).expect_err("Black cannot move White's pawn");
+        assert!(matches!(err, ParseError::Normalize(_)), "{err:?}");
+        assert!(
+            err.to_string().starts_with("Failed to normalize: "),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn jkf_with_empty_moves() {
         // The JKF schema puts no lower bound on `moves`, so `[]` is valid input
         // and must not panic. It is left as-is, not padded with a lead-in entry.
