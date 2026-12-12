@@ -90,9 +90,12 @@ pub fn parse_kif_file<P: AsRef<Path>>(path: P) -> Result<JsonKifuFormat, ParseEr
 ///
 /// # Errors
 ///
-/// This function returns [`ParseError`] if it fails to parse the string, or if its 変化
-/// blocks nest more than 256 deep: the tree is walked by recursion, and much deeper it
-/// would overflow the stack, which aborts the process.
+/// This function returns [`ParseError`] if it fails to parse the string, or if a 変化
+/// block attaches to nothing: one at ply 0, the initial position, which no move replaces;
+/// one at a ply the line it branches from does not reach; and one nested more than 256
+/// deep, as the tree is walked by recursion, and much deeper it would overflow the stack,
+/// which aborts the process. The [`ParseError::Kif`] for such a block names the reason,
+/// and points at the block's first move line, whose number is the ply.
 pub fn parse_kif_str(s: &str) -> Result<JsonKifuFormat, ParseError> {
     let s = with_final_line_ending(s);
     match kif::parse(&s).finish() {
@@ -143,8 +146,9 @@ pub fn parse_ki2_file<P: AsRef<Path>>(path: P) -> Result<JsonKifuFormat, ParseEr
 ///
 /// # Errors
 ///
-/// This function returns [`ParseError`] if it fails to parse the string, or if its 変化
-/// blocks nest more than 256 deep.
+/// This function returns [`ParseError`] if it fails to parse the string, or if a 変化
+/// block attaches to nothing, as for KIF. The [`ParseError::Ki2`] for such a block names
+/// the reason, and points at the block's `変化：N手` line.
 pub fn parse_ki2_str(s: &str) -> Result<JsonKifuFormat, ParseError> {
     let s = with_final_line_ending(s);
     match ki2::parse(&s).finish() {
@@ -1763,7 +1767,7 @@ mod tests {
 
     #[test]
     fn forks_nest_only_so_deep() {
-        use super::kakinoki::MAX_FORK_DEPTH;
+        use super::kakinoki::{ForkError, MAX_FORK_DEPTH};
 
         // Each block branches from the block before it, a ply later, so the blocks nest
         // as deep as there are blocks. The kings walk up and back, so every move is legal.
@@ -1803,10 +1807,32 @@ mod tests {
         assert_eq!(depth(&jkf), MAX_FORK_DEPTH);
         let jkf = parse_kif_str(&kif(MAX_FORK_DEPTH)).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(depth(&jkf), MAX_FORK_DEPTH);
-        let err = parse_ki2_str(&ki2(MAX_FORK_DEPTH + 1)).expect_err("too deep");
-        assert!(matches!(err, ParseError::Ki2(_)), "{err:?}");
-        let err = parse_kif_str(&kif(MAX_FORK_DEPTH + 1)).expect_err("too deep");
-        assert!(matches!(err, ParseError::Kif(_)), "{err:?}");
+        // The error is at the block one too deep, the last: its header in KI2, three lines
+        // a block, and its first move line in KIF, four lines a block.
+        let deep = MAX_FORK_DEPTH + 1;
+        let err = parse_ki2_str(&ki2(deep)).expect_err("too deep");
+        let at = format!(
+            "0: at line {}, in {}:\n変化：{}手\n^\n\n",
+            1 + 3 * deep - 1,
+            ForkError::TooDeep.context(),
+            deep + 1
+        );
+        assert!(matches!(&err, ParseError::Ki2(m) if *m == at), "{err:?}");
+        let err = parse_kif_str(&kif(deep)).expect_err("too deep");
+        // The caret is under the number, which is right-aligned in four columns.
+        let number = format!("{:4}", deep + 1);
+        let at = format!(
+            "0: at line {}, in {}:\n{number} {}\n{:>column$}\n\n",
+            4 + 4 * deep - 1,
+            ForkError::TooDeep.context(),
+            ["５八玉(59)", "５二玉(51)", "５九玉(58)", "５一玉(52)"][deep % 4],
+            '^',
+            column = number.len() - number.trim_start().len() + 1
+        );
+        assert!(matches!(&err, ParseError::Kif(m) if *m == at), "{err:?}");
+        assert!(ForkError::TooDeep
+            .context()
+            .contains(&format!(" {MAX_FORK_DEPTH} ")));
 
         // Blocks side by side do not nest, however many there are.
         let blocks = "\n変化：2手\n△５二玉\n".repeat(MAX_FORK_DEPTH + 1);
@@ -1817,6 +1843,98 @@ mod tests {
             Some(MAX_FORK_DEPTH + 1)
         );
         assert_eq!(depth(&jkf), 1);
+    }
+
+    #[test]
+    fn fork_errors_name_the_block_and_the_reason() {
+        use super::kakinoki::ForkError::{AtPlyZero, PastTheLine};
+
+        // A 変化 block that attaches to nothing was reported at the start of the moves, as
+        // nom's `MapOpt`, with nothing about the block or what is wrong with it. It is
+        // reported at the block now, and why: at a KI2 block's header, and at a KIF
+        // block's first move line, whose number is the ply.
+        let ki2 = |s: &str| match parse_ki2_str(s) {
+            Err(ParseError::Ki2(message)) => message,
+            other => panic!("{s}: {other:?}"),
+        };
+        let kif = |s: &str| match parse_kif_str(s) {
+            Err(ParseError::Kif(message)) => message,
+            other => panic!("{s}: {other:?}"),
+        };
+        let at = |line: usize, reason: super::kakinoki::ForkError, text: &str, column: usize| {
+            format!(
+                "0: at line {line}, in {}:\n{text}\n{:>column$}\n\n",
+                reason.context(),
+                '^'
+            )
+        };
+        let head = "手合割：平手\n手数----指手---------消費時間--\n   1 ７六歩(77)\n";
+
+        // The issue's three.
+        assert_eq!(
+            ki2("▲７六歩\n\n変化：3手\n△３四歩\n"),
+            at(3, PastTheLine, "変化：3手", 1)
+        );
+        assert_eq!(
+            kif(&format!("{head}\n変化：3手\n   3 ２六歩(27)\n")),
+            at(6, PastTheLine, "   3 ２六歩(27)", 4)
+        );
+        assert_eq!(
+            kif(&format!("{head}\n変化：0手\n   0 ３四歩(33)\n")),
+            at(6, AtPlyZero, "   0 ３四歩(33)", 4)
+        );
+        assert_eq!(
+            ki2("▲２六歩\n\n変化：0手\n▲７六歩\n"),
+            at(3, AtPlyZero, "変化：0手", 1)
+        );
+
+        // Past blank lines, before a KI2 header and after a KIF one, past a `#` line, and
+        // with CRLF, which the line shown leaves out.
+        assert_eq!(
+            ki2("▲７六歩\n\n\n変化：3手\n△３四歩\n"),
+            at(4, PastTheLine, "変化：3手", 1)
+        );
+        assert_eq!(
+            ki2("▲７六歩\n\n#c\n  変化：3手\n△３四歩\n"),
+            at(4, PastTheLine, "  変化：3手", 3)
+        );
+        assert_eq!(
+            kif(&format!("{head}\n変化：3手\n\n   3 ２六歩(27)\n")),
+            at(7, PastTheLine, "   3 ２六歩(27)", 4)
+        );
+        assert_eq!(
+            kif(&format!("{head}\n変化：3手\n   3 ２六歩(27)\n").replace('\n', "\r\n")),
+            at(6, PastTheLine, "   3 ２六歩(27)", 4)
+        );
+        assert_eq!(
+            ki2("▲７六歩\r\n\r\n変化：3手\r\n△３四歩\r\n"),
+            at(3, PastTheLine, "変化：3手", 1)
+        );
+
+        // A block that branches from a block, and does not reach past it.
+        assert_eq!(
+            ki2("▲２六歩 △８四歩 ▲２五歩 △８五歩\n\n変化：2手\n△３四歩\n\n変化：4手\n△４四歩\n"),
+            at(6, PastTheLine, "変化：4手", 1)
+        );
+        // Of two such blocks, the first is reported, though the second is in it.
+        assert_eq!(
+            ki2("▲２六歩\n\n変化：3手\n▲７六歩\n\n変化：4手\n△８四歩\n"),
+            at(3, PastTheLine, "変化：3手", 1)
+        );
+        // A `まで…` line in words JKF has no special for ends the main line with no
+        // special to branch from.
+        assert_eq!(
+            ki2("▲７六歩 △３四歩\nまで2手で不戦勝\n\n変化：3手\n▲２六歩\n"),
+            at(4, PastTheLine, "変化：3手", 1)
+        );
+        // KIF takes a move line after lines no rule takes for a block, with a header or
+        // not. Here a header line past a blank line, which ends the header lines, is such
+        // a line, and the move line after it is a block at a ply the main line, which has
+        // no move, does not reach.
+        assert_eq!(
+            kif("先手：A\n\n手合割：香落ち\n   1 投了\n"),
+            at(4, PastTheLine, "   1 投了", 4)
+        );
     }
 
     #[test]

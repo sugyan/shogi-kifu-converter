@@ -1,6 +1,6 @@
 use super::kakinoki::{
-    color_prefix, comment_line, merge_forks, move_comment_line, move_to, parse_without_moves,
-    piece_kind, special_word,
+    color_prefix, comment_line, fork_error, merge_forks, move_comment_line, move_to,
+    parse_without_moves, piece_kind, special_word,
 };
 use crate::jkf::*;
 use crate::normalizer::{initial_side_to_move, invert_colors, side_to_move_at};
@@ -247,6 +247,10 @@ fn fork_header(input: &str) -> IResult<&str, usize, VerboseError<&str>> {
     )(input)
 }
 
+// A 変化 block as `fork` reads it: where its header starts, the ply it branches at, and its
+// moves.
+type Block<'a> = (&'a str, (usize, Vec<MoveFormat>));
+
 // A 変化 block: its header, then the line that replaces the moves from that ply on, read
 // as the main line is, its `まで…` line included. KIF takes the ply from the number on a
 // block's first move line; KI2 moves carry no number, so it comes from the header.
@@ -255,15 +259,16 @@ fn fork_header(input: &str) -> IResult<&str, usize, VerboseError<&str>> {
 // json-kifu-format and tsshogi skip them there too.
 //
 // `first` is the side the record's marks have moving at ply 1, and `initial` the side
-// really to move there: see `parse`.
+// really to move there: see `parse`. The block comes with where its header starts, to
+// point at in an error.
 fn fork<'a>(
     first: Color,
     initial: Color,
-) -> impl FnMut(&'a str) -> IResult<&'a str, (usize, Vec<MoveFormat>), VerboseError<&'a str>> {
+) -> impl FnMut(&'a str) -> IResult<&'a str, Block<'a>, VerboseError<&'a str>> {
     move |input| {
-        let (input, ply) = preceded(
+        let (input, (at, ply)) = preceded(
             many0(preceded(separators, comment_line)),
-            preceded(separators, fork_header),
+            preceded(separators, consumed(fork_header)),
         )(input)?;
         // `moves` reads the comments before the first move into an entry for the initial
         // position. A block has no such entry: JKF has no place for comments there, so
@@ -279,8 +284,42 @@ fn fork<'a>(
                 (lead.comments.is_none() && !v.is_empty()).then_some(v)
             },
         )(input)?;
-        Ok((input, (ply, v)))
+        Ok((input, (at, (ply, v))))
     }
+}
+
+// The main line and the 変化 blocks after it, and whether every colour in them is to be
+// turned around once the blocks are attached.
+type Lines<'a> = (Vec<MoveFormat>, Vec<Block<'a>>, bool);
+
+fn lines(start: &str, initial: Color) -> IResult<&str, Lines<'_>, VerboseError<&str>> {
+    let (input, main) = moves(initial, initial)(start)?;
+    // A block's marks go the way the main line's do. Where White is to move at the start
+    // and the main line opens with ▲, as some records mark a handicap game, `normalize`
+    // turns every colour in the tree around, the blocks' included; the other way round, it
+    // rejects the record. A 反則勝ち token that opens a block, whose mark is not read, goes
+    // by the same parity, to be turned around with the rest.
+    if let Some(mmf) = main.get(1).and_then(|mf| mf.move_) {
+        let (input, forks) = many0(fork(mmf.color, initial))(input)?;
+        return Ok((input, (main, forks, false)));
+    }
+    // A main line with no move has no mark to go by, and `normalize` turns nothing around
+    // then. The first block at ply 1 to open with a move shows which way the marks go, as
+    // the number on the first move line does in KIF: where it has ▲ with White to move,
+    // the record is read again with the marks the other way round, and turned around in
+    // `parse`.
+    let (rest, forks) = many0(fork(initial, initial))(input)?;
+    let marked = forks
+        .iter()
+        .filter(|(_, (ply, _))| *ply == 1)
+        .find_map(|(_, (_, v))| v.first()?.move_)
+        .map(|mmf| mmf.color);
+    if initial == Color::White && marked == Some(Color::Black) {
+        let (input, main) = moves(Color::Black, initial)(start)?;
+        let (input, forks) = many0(fork(Color::Black, initial))(input)?;
+        return Ok((input, (main, forks, true)));
+    }
+    Ok((rest, (main, forks, false)))
 }
 
 pub(crate) fn parse(input: &str) -> IResult<&str, JsonKifuFormat, VerboseError<&str>> {
@@ -291,48 +330,17 @@ pub(crate) fn parse(input: &str) -> IResult<&str, JsonKifuFormat, VerboseError<&
         |input| {
             let (input, mut jkf) = parse_without_moves(input)?;
             let initial = initial_side_to_move(jkf.initial.as_ref());
-            // The 変化 blocks come after the main line and its `まで…` line. A block naming
-            // a ply the line it attaches to does not reach is an error, as for KIF.
-            let (input, v) = map_opt(
-                |start| {
-                    let (input, main) = moves(initial, initial)(start)?;
-                    // A block's marks go the way the main line's do. Where White is to
-                    // move at the start and the main line opens with ▲, as some records
-                    // mark a handicap game, `normalize` turns every colour in the tree
-                    // around, the blocks' included; the other way round, it rejects the
-                    // record. A 反則勝ち token that opens a block, whose mark is not read,
-                    // goes by the same parity, to be turned around with the rest.
-                    if let Some(mmf) = main.get(1).and_then(|mf| mf.move_) {
-                        let (input, forks) = many0(fork(mmf.color, initial))(input)?;
-                        return Ok((input, (main, forks, false)));
-                    }
-                    // A main line with no move has no mark to go by, and `normalize` turns
-                    // nothing around then. The first block at ply 1 to open with a move
-                    // shows which way the marks go, as the number on the first move line
-                    // does in KIF: where it has ▲ with White to move, the record is read
-                    // again with the marks the other way round, and turned around here.
-                    let (rest, forks) = many0(fork(initial, initial))(input)?;
-                    let marked = forks
-                        .iter()
-                        .filter(|(ply, _)| *ply == 1)
-                        .find_map(|(_, v)| v.first()?.move_)
-                        .map(|mmf| mmf.color);
-                    if initial == Color::White && marked == Some(Color::Black) {
-                        let (input, main) = moves(Color::Black, initial)(start)?;
-                        let (input, forks) = many0(fork(Color::Black, initial))(input)?;
-                        return Ok((input, (main, forks, true)));
-                    }
-                    Ok((rest, (main, forks, false)))
-                },
-                |(moves, forks, inverted)| {
-                    let mut moves = merge_forks(moves, forks)?;
-                    if inverted {
-                        invert_colors(moves.get_mut(1..).unwrap_or_default());
-                    }
-                    Some(moves)
-                },
-            )(input)?;
-            jkf.moves.extend(v);
+            // The 変化 blocks come after the main line and its `まで…` line. A block that
+            // attaches to nothing is an error, as for KIF, reported at its header, and
+            // why. It used to be reported at the start of the moves, as nom's `MapOpt`.
+            let (input, (moves, blocks, inverted)) = lines(input, initial)?;
+            let (ats, forks): (Vec<_>, Vec<_>) = blocks.into_iter().unzip();
+            let mut moves =
+                merge_forks(moves, forks).map_err(|(i, reason)| fork_error(ats[i], reason))?;
+            if inverted {
+                invert_colors(moves.get_mut(1..).unwrap_or_default());
+            }
+            jkf.moves.extend(moves);
             Ok((input, jkf))
         },
         pair(many0(preceded(separators, comment_line)), separators),
