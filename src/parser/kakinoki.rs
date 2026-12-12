@@ -411,8 +411,9 @@ pub(super) fn parse_without_moves(
 /// another, and so on, this many lines past the main line. `normalize`, the writers and
 /// the drop of the tree all walk it by recursion, so a tree some thousands deep overflows
 /// the stack, and that aborts the process: no caller can catch it. Records people make
-/// stay far short of this. The docs of `parse_kif_str` and `parse_ki2_str` give the
-/// number, and so does the error for a block nested deeper: see [`ForkError::context`].
+/// stay far short of this. The doc of `parse_kif_str` gives the number, which that of
+/// `parse_ki2_str` refers to, and so does the error for a block nested deeper: see
+/// [`ForkError::context`].
 pub(super) const MAX_FORK_DEPTH: usize = 256;
 
 /// Why a 変化 block attaches to nothing, as [`merge_forks`] finds it.

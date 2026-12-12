@@ -226,10 +226,16 @@ impl JsonKifuFormat {
     /// and fills in what the source format left implicit (the from-square, `same`,
     /// `promote`, `capture`, `relative` and the total times), so that every parser hands
     /// back the same shape for the same game. What follows a special is not replayed, and
-    /// is left as it is, but that a from-square of `(0, 0)`, which the parsers give a drop
-    /// to tell it apart, is taken off there too, as JKF spells a drop. Nor is `moves[0]`,
-    /// which stands for the initial position and holds its comments: a move, a special or
-    /// forks there are left as they are, and the writers leave them out.
+    /// nothing is filled in there, but a from-square of `(0, 0)`, which the parsers give a
+    /// drop to tell it apart, is taken off there too, as JKF spells a drop. `moves[0]`,
+    /// which stands for the initial position and holds its comments, is not replayed
+    /// either: a move, a special or forks there are left as they are, and the writers
+    /// leave them out.
+    ///
+    /// Where the initial position has White to move and `moves[1]` is a move coloured
+    /// Black, as the KIF parser colours a handicap game, every colour past `moves[0]` is
+    /// turned around first, those in the forks and past a special included, and so is the
+    /// side an `ILLEGAL_ACTION` special names.
     ///
     /// The `parse_*` functions call this. A value built by hand, or deserialized without
     /// [`parse_jkf_str`](crate::parser::parse_jkf_str), should go through it before it is

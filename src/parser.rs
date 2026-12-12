@@ -157,7 +157,7 @@ pub fn parse_ki2_file<P: AsRef<Path>>(path: P) -> Result<JsonKifuFormat, ParseEr
 /// replace, as for KIF, and may nest as deep: see [`parse_kif_str`].
 ///
 /// The spaces between the moves, and on the lines between them, may be full-width
-/// (U+3000) as well as ASCII, as tsshogi reads them. The header lines take ASCII ones only.
+/// (U+3000) as well as ASCII, as tsshogi reads them.
 ///
 /// One byte order mark (U+FEFF) at the start of the string is skipped.
 ///
@@ -690,7 +690,11 @@ mod tests {
         // writer still writes one left on a value built by hand as `打`.
         use crate::converter::ToKif;
         let kif = "手合割：平手\n手数----指手---------消費時間--\n   1 ７六歩(77)\n   2 ３四歩(33)\n   3 中断\n   4 ５五角打\n";
-        let jkf = parse_kif_str(kif).expect("should parse");
+        let mut jkf = parse_kif_str(kif).expect("should parse");
+        assert_eq!(jkf.to_kif_owned(), kif);
+        let mmf = jkf.moves[4].move_.as_mut().expect("a move");
+        assert_eq!(mmf.from, None);
+        mmf.from = Some(crate::jkf::PlaceFormat { x: 0, y: 0 });
         assert_eq!(jkf.to_kif_owned(), kif);
         let csa = "V2.2\nPI\n+\n+7776FU\n-3334FU\n%CHUDAN\n+0055KA\n";
         let written = parse_csa_str(csa).expect("should parse").to_kif_owned();
@@ -2091,8 +2095,9 @@ mod tests {
 
         // The initial position's comments were not written (#37). They go after the
         // position, before the first move, whatever the position is written as. The csa
-        // crate skips a comment line between any two lines of the header too, so only
-        // the text itself shows where they went.
+        // crate skips a comment line between most of the lines before the moves too (not
+        // between the rows of a `P1`..`P9` board, nor between two `P+`/`P-` lines), so
+        // reading the record back does not show where they went: the text is checked.
         let opening = |initial: &str, comment: &str, first: &str| {
             let json = format!(
                 r#"{{"header":{{}},{initial}"moves":[{{"comments":["{comment}"]}},{{"move":{first}}}]}}"#

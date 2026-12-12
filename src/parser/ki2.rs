@@ -136,7 +136,7 @@ fn result_line(input: &str) -> IResult<&str, Option<(MoveSpecial, bool)>, Verbos
 // `side` is the side really to move at the line's first ply. `first` is the side the
 // marks have moving there, for a line with no move to show it: for the main line `side`
 // itself, as `normalize` turns nothing around then, and for a 変化 block the main line's
-// parity (see `parse`). The marks have the other side where a record marks its moves the
+// parity (see `lines`). The marks have the other side where a record marks its moves the
 // other way round: ▲ for 上手, who moves first in a handicap game, or for the first mover
 // of a board with White to move.
 fn moves<'a>(
@@ -232,7 +232,8 @@ fn spaces(input: &str) -> IResult<&str, (), VerboseError<&str>> {
 // the full-width space included. It used to be nom's `multispace0`, which takes ASCII
 // whitespace only, so a full-width space between two moves, after the last move of a line
 // or on a line of its own was unread input, and the record was rejected. tsshogi reads
-// all three. The header lines, which KIF shares, still take none.
+// all three. The header lines, which KIF shares, are not read with it: a line of spaces
+// between two of them, of either kind, is still unread input, as a blank line is.
 fn separators(input: &str) -> IResult<&str, &str, VerboseError<&str>> {
     take_while(|c| matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{3000}'))(input)
 }
@@ -259,7 +260,7 @@ type Block<'a> = (&'a str, (usize, Vec<MoveFormat>));
 // json-kifu-format and tsshogi skip them there too.
 //
 // `first` is the side the record's marks have moving at ply 1, and `initial` the side
-// really to move there: see `parse`. The block comes with where its header starts, to
+// really to move there: see `lines`. The block comes with where its header starts, to
 // point at in an error.
 fn fork<'a>(
     first: Color,

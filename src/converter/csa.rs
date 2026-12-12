@@ -18,11 +18,12 @@ pub trait ToCsa {
     /// the rest of the record. The initial position's comments, those of `moves[0]`, go
     /// after the position, before the first move.
     ///
-    /// The csa crate also ends a line at an ASCII comma. Comment lines and header values
-    /// are written as they are, so whatever follows a comma on a comment line is read as
-    /// a move or a special if it looks like one, and otherwise ends the record there; a
-    /// header value with a comma makes the record unreadable. The csa crate drops the
-    /// comments it reads, so none come back through
+    /// The csa crate also ends a line at an ASCII comma, and reads what follows it as a
+    /// line of its own. Comment lines and header values are written as they are, so text
+    /// after a comma on a comment line is read as a move, a special or another comment if
+    /// it looks like one, and otherwise ends the record there; a header value is cut at
+    /// its first comma, and text after it can make the record unreadable. The csa crate
+    /// drops the comments it reads, so none come back through
     /// [`parse_csa_str`](crate::parser::parse_csa_str).
     ///
     /// A value [`normalize`](JsonKifuFormat::normalize) would reject is written as far as
