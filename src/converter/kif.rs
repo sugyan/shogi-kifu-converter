@@ -2,7 +2,7 @@ use super::kakinoki::{
     write_comments, write_header, write_initial, write_kansuji, write_sanyou_suji,
 };
 use crate::jkf::*;
-use crate::normalizer::{initial_side_to_move, side_to_move_at};
+use crate::normalizer::initial_side_to_move;
 use std::fmt::{Result, Write};
 
 /// A type that is convertible to KIF format.
@@ -40,7 +40,9 @@ impl ToKif for JsonKifuFormat {
     fn to_kif<W: Write>(&self, sink: &mut W) -> Result {
         write_header(&self.header, sink)?;
         write_initial(&self.initial, false, sink)?;
-        // KIF tells the sides apart only by the ply's parity, from whoever moves first.
+        // KIF tells the sides apart only by the moves, from whoever moves first: the side
+        // to move changes at each move, and not at a special, which takes a ply number of
+        // its own.
         let first = initial_side_to_move(self.initial.as_ref());
         write_moves(&self.moves, first, sink)?;
         Ok(())
@@ -109,10 +111,12 @@ fn write_move_kind<W: Write>(kind: Kind, sink: &mut W, offset: &mut usize) -> Re
     Ok(())
 }
 
+// Writes `moves`, a line whose first entry is at ply `index`, with `to_move` to move
+// there, and then the 変化 blocks of the moves it writes.
 fn write_move_lines<W: Write>(
     moves: &[MoveFormat],
     index: usize,
-    first: Color,
+    mut to_move: Color,
     sink: &mut W,
 ) -> Result {
     let mut forks_stack = Vec::new();
@@ -126,7 +130,7 @@ fn write_move_lines<W: Write>(
         sink.write_fmt(format_args!("{:4} ", i))?;
         let mut offset = 0;
         if let Some(mv) = &mf.move_ {
-            if mv.same.is_some() {
+            if mv.same == Some(true) {
                 sink.write_str("同　")?;
             } else {
                 write_sanyou_suji(mv.to.x, sink)?;
@@ -138,8 +142,8 @@ fn write_move_lines<W: Write>(
                 sink.write_char('成')?;
                 offset += 2;
             }
-            // `(0, 0)` is the parsers' mark for a drop, which `normalize` takes off only the
-            // moves it replays.
+            // `(0, 0)` is the parsers' mark for a drop, which `normalize` takes off, but a
+            // value built by hand may still have it.
             match mv.from {
                 Some(from) if from != PlaceFormat { x: 0, y: 0 } => {
                     sink.write_fmt(format_args!("({}{})", from.x, from.y))?;
@@ -151,7 +155,7 @@ fn write_move_lines<W: Write>(
                 }
             }
         } else if let Some(special) = mf.special {
-            let word = special_word(special, side_to_move_at(first, i));
+            let word = special_word(special, to_move);
             sink.write_str(word)?;
             // Two columns a character, like the rest of the line.
             offset += 2 * word.chars().count();
@@ -186,14 +190,23 @@ fn write_move_lines<W: Write>(
                 .iter()
                 .any(|mf| mf.move_.is_some() || mf.special.is_some())
             {
-                forks_stack.push((i, fork));
+                forks_stack.push((i, to_move, fork));
             }
         }
+        // A special takes a ply number but no turn, as the parser reads it. The side to
+        // move used to go by the parity of the number, so a 反則勝ち after a special was
+        // written as 反則負け, and the other way round.
+        if mf.move_.is_some() {
+            to_move = match to_move {
+                Color::Black => Color::White,
+                Color::White => Color::Black,
+            };
+        }
     }
-    while let Some((i, fork)) = forks_stack.pop() {
+    while let Some((i, to_move, fork)) = forks_stack.pop() {
         sink.write_char('\n')?;
         sink.write_fmt(format_args!("変化：{}手\n", i))?;
-        write_move_lines(fork, i, first, sink)?;
+        write_move_lines(fork, i, to_move, sink)?;
     }
     Ok(())
 }

@@ -225,9 +225,17 @@ impl JsonKifuFormat {
     /// Replays the record from its initial position, each line up to its first special,
     /// and fills in what the source format left implicit (the from-square, `same`,
     /// `promote`, `capture`, `relative` and the total times), so that every parser hands
-    /// back the same shape for the same game. What follows a special is not replayed.
-    /// Nor is `moves[0]`, which stands for the initial position and holds its comments: a
-    /// move, a special or forks there are left as they are, and the writers leave them out.
+    /// back the same shape for the same game. What follows a special is not replayed, and
+    /// nothing is filled in there, but a from-square of `(0, 0)`, which the parsers give a
+    /// drop to tell it apart, is taken off there too, as JKF spells a drop. `moves[0]`,
+    /// which stands for the initial position and holds its comments, is not replayed
+    /// either: a move, a special or forks there are left as they are, and the writers
+    /// leave them out.
+    ///
+    /// Where the initial position has White to move and `moves[1]` is a move coloured
+    /// Black, as the KIF parser colours a handicap game, every colour past `moves[0]` is
+    /// turned around first, those in the forks and past a special included, and so is the
+    /// side an `ILLEGAL_ACTION` special names.
     ///
     /// The `parse_*` functions call this. A value built by hand, or deserialized without
     /// [`parse_jkf_str`](crate::parser::parse_jkf_str), should go through it before it is
@@ -268,12 +276,11 @@ impl JsonKifuFormat {
         } else {
             PartialPosition::startpos()
         };
-        // KIF and KI2 have no colour on a move line and assign it from the ply's
-        // parity, taking Black to move first. When the initial position says
-        // otherwise every colour is inverted. This covers the handicap presets, which
-        // are always White to move, and a board diagram carrying a `後手番` line. A KIF
-        // record that opens with a special has no move here to go by, so the KIF parser
-        // inverts that one itself.
+        // KIF and KI2 have no colour on a move line, and the parsers assign it taking
+        // Black to move first. When the initial position says otherwise every colour is
+        // inverted. This covers the handicap presets, which are always White to move, and
+        // a board diagram carrying a `後手番` line. A KIF record that opens with a special
+        // has no move here to go by, so the KIF parser inverts that one itself.
         if pos.side_to_move() == shogi_core::Color::White
             && self
                 .moves
@@ -309,29 +316,33 @@ fn check_entries(moves: &[MoveFormat]) -> Result<(), NormalizeError> {
 }
 
 // A fork replaces a move of the main line, so its plies carry the same numbers and the
-// parser gave them colours from the same parity. Inverting has to reach them too, or
+// parser gave them colours the same way. Inverting has to reach them too, or
 // `normalize_moves` walks into a fork whose colours disagree with the position and
-// `normalize_move` rejects the whole record. KIF's 反則勝ち was given its side by the
-// same parity, so it is inverted along with the moves.
+// `normalize_move` rejects the whole record. KIF's 反則勝ち was given its side the way a
+// move is given its colour, so it is inverted along with the moves.
 pub(crate) fn invert_colors(moves: &mut [MoveFormat]) {
     for mf in moves {
-        if let Some(mmf) = &mut mf.move_ {
-            mmf.color = match mmf.color {
-                Color::Black => Color::White,
-                Color::White => Color::Black,
-            };
-        }
-        mf.special = mf.special.map(|special| match special {
-            MoveSpecial::SpecialIllegalActionBlack => MoveSpecial::SpecialIllegalActionWhite,
-            MoveSpecial::SpecialIllegalActionWhite => MoveSpecial::SpecialIllegalActionBlack,
-            special => special,
-        });
-        if let Some(forks) = &mut mf.forks {
-            for fork in forks.iter_mut() {
-                invert_colors(fork);
-            }
+        invert_entry(mf);
+        for fork in mf.forks.iter_mut().flatten() {
+            invert_colors(fork);
         }
     }
+}
+
+// The colours of one entry, and not of its forks: its move's, and the side of a foul,
+// which KIF's 反則勝ち gets the way a move gets its colour.
+pub(crate) fn invert_entry(mf: &mut MoveFormat) {
+    if let Some(mmf) = &mut mf.move_ {
+        mmf.color = match mmf.color {
+            Color::Black => Color::White,
+            Color::White => Color::Black,
+        };
+    }
+    mf.special = mf.special.map(|special| match special {
+        MoveSpecial::SpecialIllegalActionBlack => MoveSpecial::SpecialIllegalActionWhite,
+        MoveSpecial::SpecialIllegalActionWhite => MoveSpecial::SpecialIllegalActionBlack,
+        special => special,
+    });
 }
 
 // The side to move in `initial`: White in a handicap, and whoever a board names. A
@@ -343,8 +354,8 @@ pub(crate) fn initial_side_to_move(initial: Option<&Initial>) -> Color {
         .map_or(Color::Black, |pos| pos.side_to_move().into())
 }
 
-// The side to move at `ply`, when `first` moves at ply 1: what KIF and KI2 go by where a
-// line has no move to tell.
+// The side to move at `ply`, when `first` moves at ply 1: what KI2 goes by where a line
+// has no move to tell. A KI2 line ends at its first special, so none comes before `ply`.
 pub(crate) fn side_to_move_at(first: Color, ply: usize) -> Color {
     match (ply % 2 == 1, first) {
         (true, side) => side,
@@ -464,7 +475,9 @@ fn normalize_move(
     ) {
         return Err(NormalizeError::InvalidColor);
     }
-    if mmf.same.is_some() {
+    // JKF's `same` says 同 only when it is `true`. Any value used to, `false` included, and
+    // the move was played to the square of the move before it.
+    if mmf.same == Some(true) {
         mmf.to = pos
             .last_move()
             .map(|mv| PlaceFormat {
@@ -542,6 +555,10 @@ fn normalize_move(
         }
         mmf.promote = None;
         mmf.capture = None;
+        // A drop is never 同: the square of the move before it holds the piece that moved
+        // there. So `same` is `None`, as for any other move that is not, rather than a
+        // `false` the record gave.
+        mmf.same = None;
     }
     let mv = match shogi_core::Move::try_from(&*mmf) {
         Ok(mv) => mv,
@@ -584,7 +601,8 @@ fn normalize_moves(
     mut totals: [TimeFormat; 2],
     from_given: bool,
 ) -> Result<(), NormalizeError> {
-    for mf in moves {
+    let mut it = moves.iter_mut();
+    while let Some(mf) = it.next() {
         // Normalize forks
         if let Some(forks) = &mut mf.forks {
             for v in forks.iter_mut() {
@@ -606,10 +624,29 @@ fn normalize_moves(
             pos.make_move(mv)
                 .ok_or(NormalizeError::MakeMoveFailed(mv))?;
         } else {
+            unmark_drops(it.into_slice());
             break;
         }
     }
     Ok(())
+}
+
+// The moves after a special, which are not replayed, and the forks of every one of them,
+// all the way down. Their from-squares are left as the record gives them, but for the
+// `(0, 0)` the parsers give a drop to tell it apart, which `normalize_move` takes off the
+// moves it replays: JKF spells a drop as no from-square at all. It used to be left on the
+// moves after a special, and JKF written from such a record had it for a from-square.
+fn unmark_drops(moves: &mut [MoveFormat]) {
+    for mf in moves {
+        if let Some(mmf) = &mut mf.move_ {
+            if mmf.from == Some(PlaceFormat { x: 0, y: 0 }) {
+                mmf.from = None;
+            }
+        }
+        for fork in mf.forks.iter_mut().flatten() {
+            unmark_drops(fork);
+        }
+    }
 }
 
 #[cfg(test)]

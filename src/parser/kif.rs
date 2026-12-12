@@ -1,13 +1,13 @@
 use super::kakinoki::{
-    comment_line, merge_forks, move_comment_line, move_to, not_move_line, parse_without_moves,
-    piece_kind, special_word,
+    comment_line, fork_error, merge_forks, move_comment_line, move_to, not_move_line,
+    parse_without_moves, piece_kind, special_word,
 };
 use crate::jkf::*;
-use crate::normalizer::{initial_side_to_move, invert_colors};
+use crate::normalizer::{initial_side_to_move, invert_colors, invert_entry};
 use nom::branch::alt;
 use nom::bytes::complete::tag;
 use nom::character::complete::{digit1, line_ending, multispace0, not_line_ending, space0};
-use nom::combinator::{all_consuming, map, map_opt, map_res, not, opt, value};
+use nom::combinator::{all_consuming, consumed, map, map_opt, map_res, not, opt, value};
 use nom::error::VerboseError;
 use nom::multi::{many0, many1};
 use nom::sequence::{delimited, pair, preceded, separated_pair, terminated, tuple};
@@ -44,7 +44,8 @@ fn move_from(input: &str) -> IResult<&str, Option<PlaceFormat>, VerboseError<&st
 }
 
 fn move_special(input: &str) -> IResult<&str, MoveFormat, VerboseError<&str>> {
-    // 反則勝ち's side depends on the ply, so `move_line` settles it.
+    // 反則勝ち's side depends on the side to move, so `move_line` settles it, as it does a
+    // move's colour.
     map(special_word, |special| MoveFormat {
         special: Some(special),
         ..Default::default()
@@ -206,40 +207,65 @@ fn main_moves(input: &str) -> IResult<&str, (Option<usize>, Vec<MoveFormat>), Ve
 fn entire_moves(
     input: &str,
 ) -> IResult<&str, (Option<usize>, Vec<MoveFormat>), VerboseError<&str>> {
-    // The ply a fork branches at is the number printed on its first move line, so it can
-    // name a ply that does not exist in the line it attaches to: `merge_forks` gives
-    // `None` for that, and the record is rejected.
-    map_opt(
-        pair(
-            // The 手数 header, which may follow blank lines. With no header, one line no
-            // other rule takes is skipped in its place, as before, but only right after
-            // the header lines. Past a blank line it may be a bookmark, a move indented
-            // with a tab or a header line, and is left to the rules below, which read it
-            // or reject the record. One line at most, since `not_move_line` does not
-            // exclude `&`, and a greedy `many0` would eat a bookmark comment that belongs
-            // to `main_moves` and so to `moves[0]`.
-            preceded(
-                alt((
-                    preceded(many0(blank_line), tesu_line),
-                    value((), opt(preceded(not(blank_line), not_move_line))),
-                )),
-                main_moves,
-            ),
-            // The lines before a 変化 block: its header, and whatever else no rule takes,
-            // but for a bookmark. A block has no `moves[0]` to put a comment or a bookmark
-            // before its first move on, so either is rejected rather than lost: a `*`
-            // comment always was, as `not_move_line` does not read one, and a bookmark is
-            // now, where it was dropped without a word.
-            many0(preceded(
-                many0(preceded(
-                    many0(blank_line),
-                    preceded(not(tag("&")), not_move_line),
-                )),
-                moves_with_index,
+    let (input, ((first, moves), blocks)) = pair(
+        // The 手数 header, which may follow blank lines. With no header, one line no
+        // other rule takes is skipped in its place, as before, but only right after
+        // the header lines. Past a blank line it may be a bookmark, a move indented
+        // with a tab or a header line, and is left to the rules below, which read it
+        // or reject the record. One line at most, since `not_move_line` does not
+        // exclude `&`, and a greedy `many0` would eat a bookmark comment that belongs
+        // to `main_moves` and so to `moves[0]`.
+        preceded(
+            alt((
+                preceded(many0(blank_line), tesu_line),
+                value((), opt(preceded(not(blank_line), not_move_line))),
             )),
+            main_moves,
         ),
-        |((first, moves), forks)| Some((first, merge_forks(moves, forks)?)),
-    )(input)
+        // The 変化 blocks. The lines before a block are its header, and whatever else
+        // no rule takes, but for a bookmark. A block has no `moves[0]` to put a comment
+        // or a bookmark before its first move on, so either is rejected rather than
+        // lost: a `*` comment always was, as `not_move_line` does not read one, and a
+        // bookmark is now, where it was dropped without a word. Each block comes with
+        // where its first move line starts, past any blank lines and the indent, to
+        // point at in an error: the header may have been read as the last line of the
+        // block before it, but the first move line is always the block's own.
+        many0(preceded(
+            many0(preceded(
+                many0(blank_line),
+                preceded(not(tag("&")), not_move_line),
+            )),
+            preceded(multispace0, consumed(moves_with_index)),
+        )),
+    )(input)?;
+    // The ply a block branches at is the number on its first move line, so it can name ply
+    // 0 or a ply the line it attaches to does not reach, and blocks can nest too deep. The
+    // first such block is reported at that line, and why. It used to be reported at the
+    // start of the moves, as nom's `MapOpt`.
+    let (ats, forks): (Vec<_>, Vec<_>) = blocks.into_iter().unzip();
+    let moves = merge_forks(moves, forks).map_err(|(i, reason)| fork_error(ats[i], reason))?;
+    Ok((input, (first, moves)))
+}
+
+// A special takes a ply number of its own but no turn, so after an odd number of them the
+// moves are the other side's from what the parity of their numbers says, and each such
+// entry is turned around: its move's colour, or the side of its 反則勝ち. They used to be
+// read by the parity alone, so a move after `中断` read back as the other side's.
+// `flipped` says whether the specials before `moves` are odd. A fork replaces the entry
+// it is attached to, so it counts the specials before that entry, as json-kifu-format
+// does, which replays the moves and leaves the side to move as it is at a special.
+fn turn_after_specials(moves: &mut [MoveFormat], mut flipped: bool) {
+    for mf in moves {
+        for fork in mf.forks.iter_mut().flatten() {
+            turn_after_specials(fork, flipped);
+        }
+        if flipped {
+            invert_entry(mf);
+        }
+        if mf.move_.is_none() {
+            flipped = !flipped;
+        }
+    }
 }
 
 pub(crate) fn parse(input: &str) -> IResult<&str, JsonKifuFormat, VerboseError<&str>> {
@@ -252,8 +278,11 @@ pub(crate) fn parse(input: &str) -> IResult<&str, JsonKifuFormat, VerboseError<&
             |(mut jkf, (first, moves))| {
                 jkf.moves.extend(moves);
                 // The plies are coloured by the parity of their numbers, Black at the odd
-                // ones. `normalize` inverts them when White is to move and the move at ply
-                // 1 is coloured Black, which it is when the record numbers that ply odd. A
+                // ones, and then by the specials before them, which take a number but no
+                // turn.
+                turn_after_specials(jkf.moves.get_mut(1..).unwrap_or_default(), false);
+                // `normalize` inverts them when White is to move and the move at ply 1 is
+                // coloured Black, which it is when the record numbers that ply odd. A
                 // record that opens with a special has no move there to go by, so it is
                 // done here from the number: the side of a 反則勝ち, and the forks at that
                 // ply.

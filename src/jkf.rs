@@ -289,7 +289,8 @@ pub struct MoveMoveFormat {
     pub to: PlaceFormat,
     /// 駒種
     pub piece: Kind,
-    /// 同
+    /// 同: the move is to the square the move before it went to. Only `Some(true)` says so,
+    /// and `Some(false)` is taken as `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub same: Option<bool>,
     /// 成

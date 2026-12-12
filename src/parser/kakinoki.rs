@@ -3,7 +3,7 @@ use nom::branch::alt;
 use nom::bytes::complete::{is_not, tag};
 use nom::character::complete::{line_ending, none_of, not_line_ending, one_of};
 use nom::combinator::{cut, map, map_res, opt, success, value, verify};
-use nom::error::VerboseError;
+use nom::error::{VerboseError, VerboseErrorKind};
 use nom::multi::{count, many0, many1};
 use nom::sequence::{delimited, pair, preceded, separated_pair, terminated, tuple};
 use nom::IResult;
@@ -411,9 +411,45 @@ pub(super) fn parse_without_moves(
 /// another, and so on, this many lines past the main line. `normalize`, the writers and
 /// the drop of the tree all walk it by recursion, so a tree some thousands deep overflows
 /// the stack, and that aborts the process: no caller can catch it. Records people make
-/// stay far short of this. The docs of `parse_kif_str` and `parse_ki2_str` give the
-/// number.
+/// stay far short of this. The doc of `parse_kif_str` gives the number, which that of
+/// `parse_ki2_str` refers to, and so does the error for a block nested deeper: see
+/// [`ForkError::context`].
 pub(super) const MAX_FORK_DEPTH: usize = 256;
+
+/// Why a 変化 block attaches to nothing, as [`merge_forks`] finds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ForkError {
+    /// The block is at ply 0, the initial position, which no move replaces.
+    AtPlyZero,
+    /// The block is at a ply the line it branches from does not reach.
+    PastTheLine,
+    /// The block nests deeper than [`MAX_FORK_DEPTH`].
+    TooDeep,
+}
+
+impl ForkError {
+    /// What is wrong with the block, as the context of the parser's error.
+    pub(super) fn context(self) -> &'static str {
+        match self {
+            ForkError::AtPlyZero => {
+                "a 変化 block at ply 0, the initial position, which no move replaces"
+            }
+            ForkError::PastTheLine => {
+                "a 変化 block at a ply the line it branches from does not reach"
+            }
+            ForkError::TooDeep => "a 変化 block nested more than 256 deep",
+        }
+    }
+}
+
+/// The parser's error for a 変化 block that attaches to nothing, at `at`, where the block
+/// starts. It is a failure, so that no rule backtracks past it and reports the record
+/// somewhere else.
+pub(super) fn fork_error(at: &str, reason: ForkError) -> nom::Err<VerboseError<&str>> {
+    nom::Err::Failure(VerboseError {
+        errors: vec![(at, VerboseErrorKind::Context(reason.context()))],
+    })
+}
 
 /// Attaches the 変化 blocks of a KIF or KI2 record, each `(ply, moves)` in the order the
 /// record gives them, to the moves they replace.
@@ -429,55 +465,72 @@ pub(super) const MAX_FORK_DEPTH: usize = 256;
 /// `moves` is the main line, `moves[0]` included, so its index is the ply. A block has
 /// no `moves[0]`, so its index is the ply less the one it starts at.
 ///
-/// Returns `None` if a block names a ply that the line it attaches to does not reach,
-/// ply 0 included: that is the initial position, which no move replaces. Also if the
-/// blocks nest deeper than [`MAX_FORK_DEPTH`].
+/// A block that attaches to nothing is an error: one at ply 0, the initial position,
+/// which no move replaces; one at a ply the line it branches from does not reach; and one
+/// nested deeper than [`MAX_FORK_DEPTH`]. The error gives the block's index in `forks`,
+/// the first such block's, so that the parser can point at it, and the reason.
 pub(super) fn merge_forks(
     mut moves: Vec<MoveFormat>,
-    mut forks: Vec<(usize, Vec<MoveFormat>)>,
-) -> Option<Vec<MoveFormat>> {
+    forks: Vec<(usize, Vec<MoveFormat>)>,
+) -> Result<Vec<MoveFormat>, (usize, ForkError)> {
     fn attach(moves: &mut [MoveFormat], index: usize, fork: Vec<MoveFormat>) -> Option<()> {
         let mf = moves.get_mut(index)?;
         mf.forks.get_or_insert_with(Vec::new).push(fork);
         Some(())
     }
 
-    // How deep each block is, by json-kifu-format's stack itself: `chain` holds the plies
-    // of the blocks it is in, from the main line up, and the block's own. They are all
-    // measured before any is attached, so a tree too deep is not built even in part.
-    let mut chain = Vec::new();
-    for (ply, _) in &forks {
-        while chain.last().is_some_and(|p| p >= ply) {
+    // Each block in the order the record gives them, by json-kifu-format's stack itself:
+    // `chain` holds the ply each line starts at and its length, the main line's at the
+    // bottom, then those of the blocks the block is in, and the block's own. They are all
+    // checked before any is attached, so a tree that is rejected is not built even in
+    // part, and the error is about the first block that attaches to nothing. It used to be
+    // `None`, which the parsers reported at the start of the moves, and with no reason.
+    let mut chain = vec![(0, moves.len())];
+    for (index, (ply, fork)) in forks.iter().enumerate() {
+        while chain.len() > 1 && chain.last().is_some_and(|(start, _)| start >= ply) {
             chain.pop();
         }
-        chain.push(*ply);
-        if chain.len() > MAX_FORK_DEPTH {
-            return None;
+        let (start, len) = chain[chain.len() - 1];
+        if *ply == 0 {
+            return Err((index, ForkError::AtPlyZero));
+        }
+        if ply - start >= len {
+            return Err((index, ForkError::PastTheLine));
+        }
+        chain.push((*ply, fork.len()));
+        if chain.len() > MAX_FORK_DEPTH + 1 {
+            return Err((index, ForkError::TooDeep));
         }
     }
 
     // From the last block back, so that a block has all of its own forks before it is
     // moved into the line it attaches to. `stack` holds the blocks still to attach, the
     // earliest on top. A block at the same ply as the one before it stays on the stack:
-    // it is that block's sibling, not its fork.
+    // it is that block's sibling, not its fork. The check above leaves nothing to fail
+    // here, but if it did, the block is reported all the same.
+    let mut forks = forks
+        .into_iter()
+        .enumerate()
+        .map(|(index, (ply, fork))| (index, ply, fork))
+        .collect::<Vec<_>>();
     let mut stack = Vec::new();
     while let Some(fork) = forks.pop() {
         stack.push(fork);
-        if let Some((i, last)) = forks.last_mut() {
-            while stack.last().is_some_and(|(j, _)| j > i) {
-                if let Some((j, fork)) = stack.pop() {
-                    attach(last, j - *i, fork)?;
+        if let Some((_, i, last)) = forks.last_mut() {
+            while stack.last().is_some_and(|(_, j, _)| j > i) {
+                if let Some((index, j, fork)) = stack.pop() {
+                    attach(last, j - *i, fork).ok_or((index, ForkError::PastTheLine))?;
                 }
             }
         }
     }
-    while let Some((i, fork)) = stack.pop() {
+    while let Some((index, i, fork)) = stack.pop() {
         if i == 0 {
-            return None;
+            return Err((index, ForkError::AtPlyZero));
         }
-        attach(&mut moves, i, fork)?;
+        attach(&mut moves, i, fork).ok_or((index, ForkError::PastTheLine))?;
     }
-    Some(moves)
+    Ok(moves)
 }
 
 #[cfg(test)]
@@ -793,5 +846,57 @@ mod tests {
 "#[1..]
             )
         );
+    }
+
+    #[test]
+    fn merge_forks_names_the_first_block_that_attaches_to_nothing() {
+        use ForkError::{AtPlyZero, PastTheLine, TooDeep};
+
+        // What the entries hold does not matter here, only how many there are.
+        let line = |len: usize| vec![MoveFormat::default(); len];
+        // The main line, `moves[0]` and one move, reaches ply 1.
+        assert!(merge_forks(line(2), vec![(1, line(1))]).is_ok());
+        assert_eq!(
+            merge_forks(line(2), vec![(2, line(1))]),
+            Err((0, PastTheLine))
+        );
+        assert_eq!(
+            merge_forks(line(2), vec![(0, line(1))]),
+            Err((0, AtPlyZero))
+        );
+        // The blocks are checked in the order they come: the second here branches from
+        // the first and does not reach past it either, but the first is reported. They
+        // used to be attached from the last back, and the first to fail was the last.
+        assert_eq!(
+            merge_forks(line(2), vec![(3, line(1)), (4, line(1))]),
+            Err((0, PastTheLine))
+        );
+        assert_eq!(
+            merge_forks(line(2), vec![(1, line(1)), (1, line(1)), (3, line(1))]),
+            Err((2, PastTheLine))
+        );
+        // A block that branches from a block reaches as far as that block goes.
+        assert!(merge_forks(line(2), vec![(1, line(2)), (2, line(1))]).is_ok());
+        assert_eq!(
+            merge_forks(line(2), vec![(1, line(2)), (3, line(1))]),
+            Err((1, PastTheLine))
+        );
+
+        // Blocks each a ply after the one before nest as deep as there are blocks.
+        let nested = |first: usize, depth: usize| {
+            (first..first + depth)
+                .map(|ply| (ply, line(2)))
+                .collect::<Vec<_>>()
+        };
+        assert!(merge_forks(line(2), nested(1, MAX_FORK_DEPTH)).is_ok());
+        assert_eq!(
+            merge_forks(line(2), nested(1, MAX_FORK_DEPTH + 1)),
+            Err((MAX_FORK_DEPTH, TooDeep))
+        );
+        // The depth used to be measured before anything else, so it was reported over a
+        // block before it at ply 0.
+        let forks = [vec![(0, line(2))], nested(1, MAX_FORK_DEPTH)].concat();
+        assert_eq!(merge_forks(line(2), forks), Err((0, AtPlyZero)));
+        assert!(TooDeep.context().contains(&format!(" {MAX_FORK_DEPTH} ")));
     }
 }

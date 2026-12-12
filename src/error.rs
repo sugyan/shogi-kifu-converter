@@ -24,10 +24,10 @@ pub enum ConvertError {
 #[derive(Error, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum NormalizeError {
-    /// Couldn't disambiguous the [`jkf::MoveMoveFormat.from`](crate::jkf::MoveMoveFormat::from)
+    /// Couldn't disambiguate the [`jkf::MoveMoveFormat.from`](crate::jkf::MoveMoveFormat::from)
     #[error("Move `from` is ambiguous: {0:?}")]
     AmbiguousMoveFrom(Vec<shogi_core::Square>),
-    /// [`shogi_core::PartialPosition::last_move()`] is required if [`jkf::MoveMoveFormat::same`](crate::jkf::MoveMoveFormat::same) is not `None`
+    /// [`shogi_core::PartialPosition::last_move()`] is required if [`jkf::MoveMoveFormat::same`](crate::jkf::MoveMoveFormat::same) is `Some(true)`
     #[error("No previous move")]
     NoLastMove,
     /// There are no pieces at the [`shogi_core::Square`]
@@ -82,6 +82,6 @@ pub enum ParseError {
     #[error("File extension Error")]
     FileExtension,
     /// An error that occurred while normalizing [`JsonKifuFormat`](crate::jkf::JsonKifuFormat)
-    #[error("Faield to normalize: {0}")]
+    #[error("Failed to normalize: {0}")]
     Normalize(String),
 }

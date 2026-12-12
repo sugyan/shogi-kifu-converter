@@ -1,3 +1,4 @@
+use super::comment_lines;
 use crate::jkf::*;
 use crate::normalizer::{handicap_squares, HIRATE_BOARD};
 use shogi_core::Square;
@@ -10,6 +11,20 @@ pub trait ToCsa {
     ///
     /// This function returns Err(core::fmt::Error)
     /// if and only if it fails to write to `sink`.
+    ///
+    /// A comment is written a line each, after its own `'`: it is split at every line
+    /// break, `\n`, `\r\n` or a lone `\r`, and a line with no text is left out, since the
+    /// csa crate this crate reads CSA with stops at a `'` with nothing after it and drops
+    /// the rest of the record. The initial position's comments, those of `moves[0]`, go
+    /// after the position, before the first move.
+    ///
+    /// The csa crate also ends a line at an ASCII comma, and reads what follows it as a
+    /// line of its own. Comment lines and header values are written as they are, so text
+    /// after a comma on a comment line is read as a move, a special or another comment if
+    /// it looks like one, and otherwise ends the record there; a header value is cut at
+    /// its first comma, and text after it can make the record unreadable. The csa crate
+    /// drops the comments it reads, so none come back through
+    /// [`parse_csa_str`](crate::parser::parse_csa_str).
     ///
     /// A value [`normalize`](JsonKifuFormat::normalize) would reject is written as far as
     /// CSA can express it: a move entry with neither `move` nor `special` is left out, and
@@ -31,6 +46,11 @@ impl ToCsa for JsonKifuFormat {
     fn to_csa<W: Write>(&self, sink: &mut W) -> Result {
         write_header(&self.header, sink)?;
         write_initial(&self.initial, sink)?;
+        // The initial position's comments, which the KIF and KI2 writers write before the
+        // first move too. They used to be left out.
+        if let Some(comments) = self.moves.first().and_then(|mf| mf.comments.as_ref()) {
+            write_comments(comments, sink)?;
+        }
         write_moves(self.moves.get(1..).unwrap_or_default(), sink)?;
         Ok(())
     }
@@ -221,9 +241,21 @@ fn write_moves<W: Write>(moves: &[MoveFormat], sink: &mut W) -> Result {
             sink.write_fmt(format_args!("T{}\n", sec))?;
         }
         if let Some(comments) = &mf.comments {
-            for comment in comments {
-                sink.write_fmt(format_args!("'{}\n", comment))?;
-            }
+            write_comments(comments, sink)?;
+        }
+    }
+    Ok(())
+}
+
+// Each line of `comments` after its own `'`. A comment used to go out as it was, so the
+// text after a line break was read back as whatever it looked like: a move, a special, or
+// a line the csa crate stops at. A line with no text is left out: the csa crate stops at
+// a `'` with nothing after it, and drops the rest of the record without an error, which
+// the empty comments some records hold used to set off.
+fn write_comments<W: Write>(comments: &[String], sink: &mut W) -> Result {
+    for line in comments.iter().flat_map(|comment| comment_lines(comment)) {
+        if !line.is_empty() {
+            sink.write_fmt(format_args!("'{line}\n"))?;
         }
     }
     Ok(())
