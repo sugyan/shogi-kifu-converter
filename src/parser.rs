@@ -1768,6 +1768,117 @@ mod tests {
     }
 
     #[test]
+    fn csa_writer_keeps_each_comment_line_a_comment() {
+        use crate::converter::ToCsa;
+        use crate::jkf::{Initial, MoveFormat, Preset};
+
+        let essence_of =
+            |jkf: &JsonKifuFormat| (jkf.initial, tree(jkf.moves.get(1..).unwrap_or_default()));
+
+        // The CSA writer wrote a comment as `'` and the string as it was, so the text after
+        // a line break went out bare and read back as whatever it looked like (#43): a
+        // special, a move, or a line the csa crate stops at, which drops the rest of the
+        // record without an error. Each line goes after its own `'` now, split as the KIF
+        // and KI2 writers split them. A line with no text is left out: the csa crate stops
+        // at a `'` with nothing after it, and the writer wrote one for every empty comment
+        // (#37). The csa crate drops the comments it reads, so only the moves come back.
+        let p76 = r#"{"color":0,"from":{"x":7,"y":7},"to":{"x":7,"y":6},"piece":"FU"}"#;
+        let p34 = r#"{"color":1,"from":{"x":3,"y":3},"to":{"x":3,"y":4},"piece":"FU"}"#;
+        let json = format!(r#"{{"header":{{}},"moves":[{{}},{{"move":{p76}}},{{"move":{p34}}}]}}"#);
+        let jkf = parse_jkf_str(&json).expect("should parse");
+        for comment in [
+            "a",
+            "a\n%TORYO",
+            "a\n-3334FU",
+            "a\nb",
+            "a\r\nb",
+            "a\rb",
+            "a\n\nb",
+            "",
+            "\r",
+            "\r\n",
+            "\n\n",
+            "a\r\r\nb",
+        ] {
+            let mut jkf = jkf.clone();
+            jkf.moves[1].comments = Some(vec![String::from(comment)]);
+            let csa = jkf.to_csa_owned();
+            let read = parse_csa_str(&csa).unwrap_or_else(|e| panic!("{comment:?}: {e}\n{csa}"));
+            assert_eq!(tree(&read.moves[1..]), "▲76 △34", "{comment:?}\n{csa}");
+        }
+        let mut written = jkf.clone();
+        written.moves[1].comments = Some(vec![String::from("a\n%TORYO"), String::from("x\n\ny")]);
+        assert_eq!(
+            written.to_csa_owned(),
+            "V2.2\nPI\n+\n+7776FU\n'a\n'%TORYO\n'x\n'y\n-3334FU\n"
+        );
+        // A line of spaces only has text to read.
+        written.moves[1].comments = Some(vec![String::from("   ")]);
+        assert_eq!(
+            written.to_csa_owned(),
+            "V2.2\nPI\n+\n+7776FU\n'   \n-3334FU\n"
+        );
+        // The time stays right after the move, the only place the csa crate reads it, and
+        // a special's comments come after it.
+        let json = format!(
+            r#"{{"header":{{}},"moves":[{{}},{{"move":{p76},"time":{{"now":{{"m":0,"s":5}},"total":{{"m":0,"s":0}}}},"comments":["a\nb"]}},{{"move":{p34}}},{{"special":"TORYO","comments":["x\n\ny"]}}]}}"#
+        );
+        let jkf = parse_jkf_str(&json).expect("should parse");
+        let csa = jkf.to_csa_owned();
+        assert_eq!(
+            csa,
+            "V2.2\nPI\n+\n+7776FU\nT5\n'a\n'b\n-3334FU\n%TORYO\n'x\n'y\n"
+        );
+        let read = parse_csa_str(&csa).unwrap_or_else(|e| panic!("{e}\n{csa}"));
+        assert_eq!(tree(&read.moves[1..]), "▲76 △34 Toryo");
+        assert_eq!(read.moves[1].time.map(|t| (t.now.m, t.now.s)), Some((0, 5)));
+
+        // The initial position's comments were not written (#37). They go after the
+        // position, before the first move, whatever the position is written as. The csa
+        // crate skips a comment line between any two lines of the header too, so only
+        // the text itself shows where they went.
+        let opening = |initial: &str, comment: &str, first: &str| {
+            let json = format!(
+                r#"{{"header":{{}},{initial}"moves":[{{"comments":["{comment}"]}},{{"move":{first}}}]}}"#
+            );
+            parse_jkf_str(&json).unwrap_or_else(|e| panic!("{json}: {e}"))
+        };
+        for (jkf, csa) in [
+            (
+                opening("", "a\\n\\nb", p76),
+                "V2.2\nPI\n+\n'a\n'b\n+7776FU\n",
+            ),
+            (
+                opening(r#""initial":{"preset":"KY"},"#, "c", p34),
+                "V2.2\nPI11KY\n-\n'c\n-3334FU\n",
+            ),
+        ] {
+            assert_eq!(jkf.to_csa_owned(), csa);
+            let read = parse_csa_str(csa).unwrap_or_else(|e| panic!("{e}\n{csa}"));
+            assert_eq!(tree(&read.moves[1..]), tree(&jkf.moves[1..]), "{csa}");
+        }
+        let mut jkf = parse_jkf_file("data/tests/csa/tsumeshogi.json").expect("should parse");
+        jkf.moves[0].comments = Some(vec![String::from("c")]);
+        let csa = jkf.to_csa_owned();
+        assert!(csa.contains("\n+\n'c\n+"), "{csa}");
+        let read = parse_csa_str(&csa).unwrap_or_else(|e| panic!("{e}\n{csa}"));
+        assert_eq!(essence_of(&read), essence_of(&jkf), "{csa}");
+        // With no position to write, they still come after the header.
+        let jkf = JsonKifuFormat {
+            initial: Some(Initial {
+                preset: Preset::PresetOther,
+                data: None,
+            }),
+            moves: vec![MoveFormat {
+                comments: Some(vec![String::from("c")]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(jkf.to_csa_owned(), "V2.2\n'c\n");
+    }
+
+    #[test]
     fn kif_declined_promotion() {
         // A `不成` move line used to fail to parse, which stopped `many1` and left the
         // rest of the file unconsumed — the call still returned `Ok`, with the game
@@ -2049,7 +2160,7 @@ mod tests {
         // KI2 carries no from-square and no times, so compare the initial position and
         // the part of each move every format does carry, and the special that ends each
         // line, which every format writes. KIF and KI2 carry forks too, which CSA has no
-        // way to write: the CSA fixtures have none.
+        // way to write, so a record written as CSA is compared without them.
         #[derive(Debug, PartialEq)]
         enum Entry {
             // (color, piece, to.x, to.y, promote)
@@ -2105,17 +2216,17 @@ mod tests {
                     _ => parse_ki2_file(&path),
                 }
                 .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-                // Into KIF and KI2 from every format, not only back into its own. Into CSA
-                // only from CSA: the csa crate stops at a comment with no text or one
-                // holding a comma (`oui202106290101.kif` has empty ones) and drops the
-                // rest without an error.
-                let mut written = vec![
+                // Into every format from every format, not only back into its own. Into
+                // CSA it used to be only from CSA: the writer wrote a `'` with no text for
+                // an empty comment, where the csa crate stops and drops the rest of the
+                // record without an error, so `oui202106290101.kif`, which has empty
+                // ones, read back with 1 of its 104 moves. A comment holding an ASCII
+                // comma still cuts the record short; no fixture has one.
+                let written = [
                     ("KIF", parse_kif_str(&original.to_kif_owned())),
                     ("KI2", parse_ki2_str(&original.to_ki2_owned())),
+                    ("CSA", parse_csa_str(&original.to_csa_owned())),
                 ];
-                if ext == "csa" {
-                    written.push(("CSA", parse_csa_str(&original.to_csa_owned())));
-                }
                 for (format, reparsed) in written {
                     let reparsed = reparsed.unwrap_or_else(|e| {
                         panic!(
@@ -2123,8 +2234,12 @@ mod tests {
                             path.display()
                         )
                     });
+                    let (initial, mut line) = essence(&original);
+                    if format == "CSA" {
+                        line.iter_mut().for_each(|node| node.forks.clear());
+                    }
                     assert_eq!(
-                        essence(&original),
+                        (initial, line),
                         essence(&reparsed),
                         "{} as {format}",
                         path.display()
